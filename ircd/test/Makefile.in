@@ -90,6 +90,7 @@ CMOCKA_TESTPROGS = \
 	stale_cmocka \
 	strset_cmocka \
 	stale_marks_cmocka \
+	webpush_resync_cmocka \
 	chathistory_absence_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
@@ -218,6 +219,7 @@ DEP_SRC = \
 	stale_cmocka.c \
 	strset_cmocka.c \
 	stale_marks_cmocka.c \
+	webpush_resync_cmocka.c \
 	chathistory_absence_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
@@ -1497,6 +1499,15 @@ METADATA_RESYNC_CMOCKA_OBJS = metadata_resync_cmocka.o ../metadata_sync.o \
 	../stale.o ../strset.o fake_db.o
 metadata_resync_cmocka: $(METADATA_RESYNC_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=db_env_open $(METADATA_RESYNC_CMOCKA_OBJS) $(CMOCKA_LIBS) $(ZSTD_LIBS)
+
+# webpush_resync tests - the stale-data resync of a suspect web push store
+# from a current server's burst, on the REAL ../webpush_resync.o over an
+# in-memory subscription store (the test's)
+WEBPUSH_RESYNC_CMOCKA_OBJS = webpush_resync_cmocka.o ../webpush_resync.o \
+	../webpush_expiry.o ../stale.o ../strset.o ../ircd_string.o \
+	../ircd_snprintf.o ../ircd_alloc.o
+webpush_resync_cmocka: $(WEBPUSH_RESYNC_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(WEBPUSH_RESYNC_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # strset tests - the exact string set; the module is pure
 strset_test.o: ../strset.c ../../include/strset.h

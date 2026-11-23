@@ -251,6 +251,7 @@ IRCD_SRC = \
 	stale.c \
 	strset.c \
 	stale_marks.c \
+	webpush_resync.c \
 	metadata_prereg.c \
 	metadata_sync.c \
 	m_rehash.c \

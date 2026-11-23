@@ -138,6 +138,8 @@ int mdsync_resync_begin(struct Client *link)
   return begin_rc;
 }
 
+int webpush_resync_begin(struct Client *link) { (void)link; return -1; }
+
 /* STATS lines. */
 static char report[2048];
 int send_reply(struct Client *to, int reply, ...)

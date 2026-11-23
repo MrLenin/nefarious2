@@ -61,6 +61,7 @@
 #include "handlers.h"
 #include "send.h"
 #include "stale_marks.h"
+#include "webpush_resync.h"
 #include "struct.h"
 #include "sys.h"
 #include "websocket.h"
@@ -700,6 +701,10 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
      * every other, and its stores' linked mark says since when. */
     if (cli_serv(bcptr)->up == &me && !cli_serv(&me)->down)
       stale_marks_link_lost();
+    /* A web push resync with this direct link ends with it (still
+     * suspect); the metadata one ends as the link's state is freed. */
+    if (cli_serv(bcptr)->up == &me)
+      webpush_resync_link_gone(bcptr);
 
     if (MyConnect(bcptr))
       Count_serverdisconnects(UserStats);

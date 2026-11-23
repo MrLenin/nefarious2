@@ -2423,3 +2423,13 @@ When every account has been asked the store is current.  If the server
 held no account data at all the store stays suspect, and so it does if
 the link goes first; the next server claiming C starts again.  "STATS
 stale" shows the progress.
+
+A suspect web push store resyncs the same way with the first directly
+linked server that claims C, from that server's burst, which is every
+subscription it holds: none of its own subscriptions armed before it
+went away is sent to that server until the resync ends, and at that
+server's end of burst, for each account with at least one subscription
+in the burst, its subscriptions of that account armed before it went
+away and not in the burst are removed.  Accounts absent from the burst
+keep theirs.  An empty burst shows none of the data: the store stays
+suspect and nothing is removed.

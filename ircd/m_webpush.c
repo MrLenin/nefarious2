@@ -58,6 +58,8 @@
 #include "numeric.h"
 #include "numnicks.h"
 #include "s_user.h"
+#include "list.h"
+#include "webpush_resync.h"
 #include "send.h"
 #include "webpush.h"
 #include "webpush_line.h"
@@ -630,6 +632,12 @@ static void webpush_subs_cache_invalidate(const char *account)
   i = wp_subs_slot(account);
   if (0 == ircd_strcmp(wp_subs_cache[i].account, account))
     wp_subs_cache[i].at = 0;
+}
+
+/** See include/webpush_resync.h. */
+void webpush_subs_forget(const char *account)
+{
+  webpush_subs_cache_invalidate(account);
 }
 
 static int webpush_store_count_cached(const char *account)
@@ -1516,6 +1524,10 @@ static int burst_iter_cb(const char *account, const char *stored, void *data)
    * under. */
   if (webpush_record_key_id(stored, keyid, sizeof(keyid)) != 0)
     keyid[0] = '\0';
+  /* A suspect store resyncing with this server holds back what it armed
+   * before it went away (webpush_resync.h). */
+  if (webpush_resync_withheld(bctx->cptr, webpush_armed_at(stored)))
+    return 0;
   sendcmdto_one(&me, CMD_WEBPUSH, bctx->cptr, "B %s %s %s %s %lld %s",
                 account, endpoint, p256dh, auth_buf, webpush_armed_at(stored),
                 keyid[0] ? keyid : "-");
@@ -2227,6 +2239,34 @@ void webpush_report_stats(struct Client *to, const struct StatDesc *sd, char *pa
  * @param[in] parv Argument vector.
  * @return 0 on success.
  */
+/** Relay a subscription line ("R" or "B") to every server but @a except,
+ * holding it back from a server a suspect store resyncs with when it was
+ * armed before the store went away (webpush_resync.h). */
+static void wp_relay_sub(struct Client *from, struct Client *except,
+                         const char *sub, const char *account,
+                         const char *endpoint, const char *p256dh,
+                         const char *auth_secret, long long armed,
+                         const char *keyid)
+{
+  struct DLink *lp;
+
+  if (!webpush_resync_withholding(armed)) {
+    sendcmdto_serv_butone_v3(from, CMD_WEBPUSH, except, "%s %s %s %s %s %lld %s",
+                             sub, account, endpoint, p256dh, auth_secret,
+                             armed, keyid);
+    return;
+  }
+  for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+    struct Client *to = lp->value.cptr;
+
+    if (to == except || !IsServer(to) || !IsIRCv3Aware(to)
+        || webpush_resync_withheld(to, armed))
+      continue;
+    sendcmdto_one(from, CMD_WEBPUSH, to, "%s %s %s %s %s %lld %s",
+                  sub, account, endpoint, p256dh, auth_secret, armed, keyid);
+  }
+}
+
 int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   const char *subcmd;
@@ -2295,9 +2335,8 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     webpush_store_receive(account, endpoint, p256dh, auth_secret, armed, keyid);
 
     /* Propagate to other servers, arming time and key id included */
-    sendcmdto_serv_butone_v3(sptr, CMD_WEBPUSH, cptr, "R %s %s %s %s %lld %s",
-                          account, endpoint, p256dh, auth_secret, armed,
-                          keyid[0] ? keyid : "-");
+    wp_relay_sub(sptr, cptr, "R", account, endpoint, p256dh, auth_secret,
+                 armed, keyid[0] ? keyid : "-");
 
     return 0;
   }
@@ -2332,14 +2371,16 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
      * with a newer stamp, or every relink would resurrect what the
      * sweep removed. */
     webpush_store_receive(account, endpoint, p256dh, auth_secret, armed, keyid);
+    /* The burst of a server a suspect store resyncs with: the full set it
+     * holds (webpush_resync_eob() at its end of burst). */
+    webpush_resync_note(cptr, account, endpoint);
 
     /* Relay onward: the servers behind us never see the linking
      * server's burst otherwise, so a registration made on a split-off
      * leaf only ever reached its direct peer.  Idempotent at every hop
      * (newer arming time wins), tree topology terminates it. */
-    sendcmdto_serv_butone_v3(sptr, CMD_WEBPUSH, cptr, "B %s %s %s %s %lld %s",
-                          account, endpoint, p256dh, auth_secret, armed,
-                          keyid[0] ? keyid : "-");
+    wp_relay_sub(sptr, cptr, "B", account, endpoint, p256dh, auth_secret,
+                 armed, keyid[0] ? keyid : "-");
     return 0;
   }
 

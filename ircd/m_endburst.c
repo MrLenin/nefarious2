@@ -101,6 +101,7 @@
 #include "numeric.h"
 #include "numnicks.h"
 #include "send.h"
+#include "webpush_resync.h"
 #include "ircd_features.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
@@ -228,6 +229,10 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * presence_burst_sync just above. */
     if (IsIRCv3Aware(sptr))
       mdsync_link_eob(sptr);
+
+    /* A suspect web push store resyncing with this server: its burst
+     * is whole now (webpush_resync.h). */
+    webpush_resync_eob(sptr);
 
     /* W3 Task 16 (fix rounds 2 and 4): the holder's away barrier -- a
      * PING behind our burst, now that the link's end of burst has come and

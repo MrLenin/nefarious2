@@ -1216,6 +1216,11 @@ void mdsync_link_eob(struct Client *link)
   (void)link;
 }
 
+void webpush_resync_eob(struct Client *link)
+{
+  (void)link;
+}
+
 void sasl_webhook_link_catchup(struct Client *cptr)
 {
   (void)cptr;

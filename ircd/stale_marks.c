@@ -32,6 +32,7 @@
 #include "numeric.h"
 #include "send.h"
 #include "struct.h"
+#include "webpush_resync.h"
 #include "webpush_store.h"
 
 #include <stdarg.h>
@@ -234,8 +235,10 @@ static int resync_begin(enum stale_store_id id, struct Client *peer)
   switch (id) {
   case STALE_STORE_METADATA:
     return mdsync_resync_begin(peer);
+  case STALE_STORE_WEBPUSH:
+    return webpush_resync_begin(peer);
   default:
-    return -1;   /* not yet */
+    return -1;
   }
 }
 
