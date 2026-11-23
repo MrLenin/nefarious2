@@ -589,6 +589,29 @@ static void a_cut_answer_keeps_the_account(void **state)
   assert_int_equal(outcome, STALE_RESYNC_DONE);
 }
 
+/** One row short of the cap (MDSYNC_RESYNC_KEYS - 1) the answer cannot
+ * have been cut: the account is replaced. */
+static void an_answer_one_short_of_the_cap_is_whole(void **state)
+{
+  char accounts[400], key[16];
+  unsigned long seq;
+  int i;
+
+  row("ann", "mine", "1", PRE);
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+  mdsync_link_eob(&peer);
+  seq = last_request(&peer, accounts, sizeof(accounts));
+  for (i = 0; i < MDSYNC_RESYNC_KEYS - 1; i++) {
+    snprintf(key, sizeof(key), "k%03d", i);
+    peer_line();
+    mdsync_resync_note_row(&peer, &peer, "ann", key, MDSYNC_ROW_TAKEN);
+  }
+  peer_line();
+  mdsync_on_pull_end(&peer, seq);
+  assert_false(has("ann", "mine"));
+  assert_int_equal(outcome, STALE_RESYNC_DONE);
+}
+
 /** More rows of our own than an uncut answer could carry: kept whole. */
 static void more_rows_than_an_answer_carries_keeps_the_account(void **state)
 {
@@ -907,22 +930,26 @@ static void each_request_has_its_own_deadline(void **state)
 /* Exact membership: a delete never rests on a hash                    */
 /* ------------------------------------------------------------------ */
 
-/** "glbvs" and "yacxa" have the same 32-bit FNV-1a hash: a key the answer
- * held must not stand in for another one it did not. */
+/** The answer set's entries are "<account>\0<key>": "ann\0solppdhp" and
+ * "ann\0maqafvbd" have the same 32-bit FNV-1a hash (the set's own hash,
+ * checked here), so a key the answer held must not stand in for another
+ * one it did not. */
 static void colliding_key_names_are_told_apart(void **state)
 {
   char accounts[400];
   unsigned long seq;
-  static const char *const rows[] = { "ann", "glbvs", NULL };
+  static const char *const rows[] = { "ann", "solppdhp", NULL };
 
-  row("ann", "glbvs", "1", PRE);       /* in the answer: stays */
-  row("ann", "yacxa", "2", PRE);       /* not in it: removed */
+  assert_int_equal(strset_hash("ann\0solppdhp", 12),
+                   strset_hash("ann\0maqafvbd", 12));
+  row("ann", "solppdhp", "1", PRE);    /* in the answer: stays */
+  row("ann", "maqafvbd", "2", PRE);    /* not in it: removed */
   assert_int_equal(mdsync_resync_begin(&peer), 0);
   mdsync_link_eob(&peer);
   seq = last_request(&peer, accounts, sizeof(accounts));
   answer(seq, rows);
-  assert_true(has("ann", "glbvs"));
-  assert_false(has("ann", "yacxa"));
+  assert_true(has("ann", "solppdhp"));
+  assert_false(has("ann", "maqafvbd"));
 }
 
 static unsigned int one_bucket(const void *key, size_t len)
@@ -965,6 +992,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_legacy_link_cannot_resync, setup, teardown),
     cmocka_unit_test_setup_teardown(the_sweep_replaces_per_account, setup, teardown),
     cmocka_unit_test_setup_teardown(a_cut_answer_keeps_the_account, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_answer_one_short_of_the_cap_is_whole, setup, teardown),
     cmocka_unit_test_setup_teardown(more_rows_than_an_answer_carries_keeps_the_account, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peer_with_no_account_data_is_no_authority, setup, teardown),
     cmocka_unit_test_setup_teardown(an_empty_store_is_done_at_once, setup, teardown),
