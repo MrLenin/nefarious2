@@ -59,6 +59,7 @@
 #include "s_user.h"
 #include "send.h"
 #include "stale.h"
+#include "stale_marks.h"
 #include "struct.h"
 
 #include <limits.h>
@@ -411,6 +412,52 @@ void metadata_lmdb_shutdown(void)
 int metadata_lmdb_is_available(void)
 {
   return metadata_lmdb_available;
+}
+
+/** See include/stale_marks.h: a row of the environment's default column
+ * family (beside schema/casefold), never one a resync deletes from. */
+int metadata_meta_get(const char *name, char *out, size_t outsz)
+{
+  struct db_cf *cf = NULL;
+  struct db_val v = { NULL, 0 };
+  int rc;
+
+  if (!metadata_lmdb_available || !name || !out || outsz == 0
+      || db_cf_open(metadata_db_env, "default", NULL, &cf) != DB_OK || !cf)
+    return -1;
+  rc = db_get(metadata_db_env, cf, name, strlen(name), NULL, &v);
+  if (rc == DB_NOTFOUND)
+    return 0;
+  if (rc != DB_OK)
+    return -1;
+  if (v.len >= outsz) {
+    db_val_free(&v);
+    return -1;
+  }
+  memcpy(out, v.base, v.len);
+  out[v.len] = '\0';
+  db_val_free(&v);
+  return 1;
+}
+
+/** See include/stale_marks.h. */
+int metadata_meta_put(const char *name, const char *val, int durable)
+{
+  struct db_cf *cf = NULL;
+  struct db_writebatch *wb;
+  int rc;
+
+  if (!metadata_lmdb_available || !name || !val
+      || db_cf_open(metadata_db_env, "default", NULL, &cf) != DB_OK || !cf)
+    return -1;
+  wb = db_writebatch_new(metadata_db_env);
+  if (!wb)
+    return -1;
+  rc = db_writebatch_put(wb, cf, name, strlen(name), val, strlen(val));
+  if (rc == DB_OK)
+    rc = db_writebatch_commit(wb, durable);
+  db_writebatch_destroy(wb);
+  return rc == DB_OK ? 0 : -1;
 }
 
 /** Decode the visibility prefix from a just-decoded (post-TTL-strip) row
@@ -1681,6 +1728,8 @@ int metadata_account_purge_expired(void)
 int metadata_lmdb_init(const char *dbpath) { return -1; }
 void metadata_lmdb_shutdown(void) { }
 int metadata_lmdb_is_available(void) { return 0; }
+int metadata_meta_get(const char *name, char *out, size_t outsz) { (void)name; (void)out; (void)outsz; return -1; }
+int metadata_meta_put(const char *name, const char *val, int durable) { (void)name; (void)val; (void)durable; return -1; }
 int metadata_account_get(const char *account, const char *key, char *value) { return -1; }
 int metadata_account_get_vis(const char *account, const char *key, char *value, size_t value_len, int *visibility) { (void)account; (void)key; (void)value; (void)value_len; (void)visibility; return -1; }
 int metadata_account_set(const char *account, const char *key, const char *value, int visibility) { (void)visibility; return -1; }

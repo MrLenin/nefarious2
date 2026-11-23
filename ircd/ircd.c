@@ -72,6 +72,7 @@
 #include "s_stats.h"
 #include "s_user.h"
 #include "send.h"
+#include "stale_marks.h"
 #include "ssl.h"
 #include "sys.h"
 #include "uping.h"
@@ -328,6 +329,8 @@ static void shutdown_stores(void)
                               * in and cancels the queued ones
                               * (store_jobs_quiesce): the pool itself is
                               * stopped only in shutdown_writers() */
+  stale_marks_shutdown();    /* linked now, while linked: before the
+                              * stores that keep the mark close */
   webpush_store_shutdown();
   metadata_shutdown();       /* metadata, read markers, bouncer sessions,
                               * presence records */
@@ -790,6 +793,7 @@ static void presence_alive_callback(struct Event* ev)
   (void)ev;
   presence_alive_tick();
   history_recv_alive_tick();   /* the receive windows' own (W5 Task 9) */
+  stale_marks_tick();          /* the stores' linked mark (STALE_AFTER) */
 }
 
 /** Compute the effective interval for the history_purge_timer.
@@ -1349,6 +1353,8 @@ int main(int argc, char **argv) {
     }
     timer_add(timer_init(&presence_alive_timer), presence_alive_callback, 0,
               TT_PERIODIC, 60);
+    /* The stale-data marks of the stores just opened (STALE_AFTER). */
+    stale_marks_load();
 
     /* Receive windows (W5 Task 9): close every window the last run left
      * open -- a crash, or a clean DIE/RESTART (the stores close before

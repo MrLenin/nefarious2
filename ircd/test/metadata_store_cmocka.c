@@ -45,6 +45,7 @@
 #include "metadata_lww.h"
 #include "metadata_sync.h"
 #include "stale.h"
+#include "stale_marks.h"
 
 /* ------------------------------------------------------------------ */
 /* The settings and the clock                                          */
@@ -445,6 +446,33 @@ static void the_clear_floor_lives_at_least_the_limit(void **state)
   assert_true(metadata_account_floor_in_force("pat"));
 }
 
+/* ------------------------------------------------------------------ */
+/* The stale-data marks' row (metadata_meta_get / _put)                */
+/* ------------------------------------------------------------------ */
+
+/** The row round-trips, and lives in the default column family: none of
+ * the account data's column families holds it (a resync deletes from
+ * those). */
+static void the_marks_row_lives_in_the_default_family(void **state)
+{
+  char buf[64];
+
+  assert_int_equal(metadata_meta_get(STALE_MARKS_ROW, buf, sizeof(buf)), 0);
+  assert_int_equal(metadata_meta_put(STALE_MARKS_ROW, "1 2 3 4", 1), 0);
+  assert_int_equal(metadata_meta_get(STALE_MARKS_ROW, buf, sizeof(buf)), 1);
+  assert_string_equal(buf, "1 2 3 4");
+  assert_int_equal(fake_db_rows(cf_named("default")), 2);   /* + schema/casefold */
+  assert_int_equal(fake_db_rows(cf_named("metadata")), 0);
+  assert_int_equal(fake_db_rows(cf_named("metadata_clock")), 0);
+  /* Too small a buffer is an error, not a truncation. */
+  assert_int_equal(metadata_meta_get(STALE_MARKS_ROW, buf, 4), -1);
+  /* No store: an error. */
+  metadata_lmdb_shutdown();
+  assert_int_equal(metadata_meta_get(STALE_MARKS_ROW, buf, sizeof(buf)), -1);
+  assert_int_equal(metadata_meta_put(STALE_MARKS_ROW, "x", 0), -1);
+  assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -465,6 +493,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(tombstone_ttl_0_keeps_them_past_the_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(a_limit_below_a_minute_is_a_minute, setup, teardown),
     cmocka_unit_test_setup_teardown(the_clear_floor_lives_at_least_the_limit, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_marks_row_lives_in_the_default_family, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

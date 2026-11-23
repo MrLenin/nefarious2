@@ -60,6 +60,7 @@
 #include "s_user.h"
 #include "handlers.h"
 #include "send.h"
+#include "stale_marks.h"
 #include "struct.h"
 #include "sys.h"
 #include "websocket.h"
@@ -695,6 +696,10 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
     /* Remove downlink list node of uplink */
     remove_dlink(&(cli_serv(cli_serv(bcptr)->up))->down, cli_serv(bcptr)->updown);
     cli_serv(bcptr)->updown = 0;
+    /* The last direct server link went: from now this server is split from
+     * every other, and its stores' linked mark says since when. */
+    if (cli_serv(bcptr)->up == &me && !cli_serv(&me)->down)
+      stale_marks_link_lost();
 
     if (MyConnect(bcptr))
       Count_serverdisconnects(UserStats);

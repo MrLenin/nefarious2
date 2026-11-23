@@ -2391,3 +2391,8 @@ This server uses it for:
 Every server of a network should use the same value: a server that
 forgets sooner than its peers can answer a returning server with less
 than it needs.  A value below 60 is read as 60 (useful only for tests).
+
+Each store that can come back with old data (metadata, web push) keeps
+the last time any server was linked to this one and when the store was
+first seen; "STATS stale" (operators) shows them, with what this server
+makes of them.

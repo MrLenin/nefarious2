@@ -56,6 +56,7 @@
 #include "authtoken.h"
 #include "sasl_webhook.h"
 #include "webpush.h"
+#include "stale_marks.h"
 #include "s_user.h"
 #include "send.h"
 #include "shun.h"
@@ -749,6 +750,9 @@ struct StatDesc statsinfo[] = {
   { ' ', "webpush", STAT_FLAG_OPERONLY, FEAT_LAST_F,
     webpush_report_stats, 0,
     "WEBPUSH VAPID key ring and subscription statistics." },
+  { ' ', "stale", STAT_FLAG_OPERONLY, FEAT_LAST_F,
+    stale_report, 0,
+    "Stale-data limit: each store's marks and state, this server's claim." },
   { ' ', "webhook", STAT_FLAG_OPERONLY, FEAT_LAST_F,
     sasl_webhook_report_stats, 0,
     "Keycloak webhook listener: transport, refusals, handler counters." },

@@ -87,6 +87,7 @@ CMOCKA_TESTPROGS = \
 	metadata_prereg_cmocka \
 	metadata_store_cmocka \
 	stale_cmocka \
+	stale_marks_cmocka \
 	chathistory_absence_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
@@ -212,6 +213,7 @@ DEP_SRC = \
 	metadata_prereg_cmocka.c \
 	metadata_store_cmocka.c \
 	stale_cmocka.c \
+	stale_marks_cmocka.c \
 	chathistory_absence_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
@@ -1472,6 +1474,14 @@ stale_test.o: ../stale.c ../../include/stale.h
 STALE_CMOCKA_OBJS = stale_cmocka.o stale_test.o
 stale_cmocka: $(STALE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(STALE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# stale_marks tests - the stale-data marks each store keeps, their
+# writers and STATS stale, on the REAL ../stale_marks.o over two
+# in-memory stores; the rest of the ircd it reaches is the test's
+STALE_MARKS_CMOCKA_OBJS = stale_marks_cmocka.o ../stale_marks.o ../stale.o \
+	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
+stale_marks_cmocka: $(STALE_MARKS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(STALE_MARKS_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # bouncer_record tests - the record decoder calls nothing in the ircd
 bouncer_record_test.o: ../bouncer_record.c ../../include/bouncer_record.h ../../include/bouncer_session.h
