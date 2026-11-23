@@ -25,12 +25,14 @@
 #include "ircd_log.h"
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
+#include "list.h"
 #include "metadata.h"
 #include "numeric.h"
 #include "send.h"
 #include "struct.h"
 #include "webpush_store.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +41,23 @@
 static struct stale_store stores[STALE_STORES];
 
 static const char *const store_names[STALE_STORES] = { "metadata", "webpush" };
+
+/** The last thing a store's state did, for STATS stale, and when. */
+static char last_decision[STALE_STORES][160];
+static time_t last_decision_at[STALE_STORES];
+
+/** Record (and log) what store @a id just did. */
+static void decided(enum stale_store_id id, const char *pattern, ...)
+{
+  va_list vl;
+
+  va_start(vl, pattern);
+  ircd_vsnprintf(0, last_decision[id], sizeof(last_decision[id]), pattern, vl);
+  va_end(vl);
+  last_decision_at[id] = CurrentTime;
+  log_write(LS_SYSTEM, L_INFO, 0, "stale: %s store: %s", store_names[id],
+            last_decision[id]);
+}
 
 /** Is store @a id open: its feature on, and the store opened? */
 static int store_open(enum stale_store_id id)
@@ -134,6 +153,7 @@ void stale_marks_load(void)
     int rc;
 
     memset(s, 0, sizeof(*s));
+    last_decision[id][0] = '\0';
     s->open = store_open((enum stale_store_id)id);
     if (!s->open)
       continue;
@@ -174,8 +194,58 @@ static void write_linked(int durable)
 
 void stale_marks_tick(void)
 {
-  if (stale_marks_linked_now())
-    write_linked(0);
+  time_t limit = stale_limit();
+  int linked = stale_marks_linked_now();
+  int id;
+
+  for (id = 0; id < STALE_STORES; id++) {
+    struct stale_store *s = &stores[id];
+    int changed = 0;
+
+    if (!s->open)
+      continue;
+    if (stale_suspect_expire(&s->m, CurrentTime, limit)) {
+      changed = 1;
+      decided((enum stale_store_id)id,
+              "suspect for longer than STALE_AFTER: current, data kept");
+    }
+    if (linked) {
+      s->m.linked = CurrentTime;
+      changed = 1;
+    }
+    if (changed)
+      row_put((enum stale_store_id)id, 0);
+  }
+}
+
+void stale_marks_link_up(struct Client *cptr)
+{
+  time_t limit = stale_limit();
+  int isolated = !stale_marks_linked_now();
+  int claims = cptr && IsStoresCurrent(cptr);
+  int id;
+
+  for (id = 0; id < STALE_STORES; id++) {
+    struct stale_store *s = &stores[id];
+
+    if (!s->open)
+      continue;
+    if (isolated) {
+      time_t was = s->m.linked;
+
+      if (stale_isolation_end(&s->m, CurrentTime, limit))
+        decided((enum stale_store_id)id,
+                "split from every server for %lds (longer than STALE_AFTER) "
+                "until the link to %s: suspect, boundary %ld",
+                (long)(CurrentTime - was), cli_name(cptr),
+                (long)s->m.stale_mark);
+      /* Linked from now; on disk before the link's burst. */
+      s->m.linked = CurrentTime;
+      row_put((enum stale_store_id)id, 1);
+    }
+    if (stale_should_resync(&s->m, CurrentTime, limit, claims, s->resyncing))
+      decided((enum stale_store_id)id, "met %s, which claims C", cli_name(cptr));
+  }
 }
 
 void stale_marks_link_lost(void)
@@ -238,5 +308,21 @@ void stale_report(struct Client *to, const struct StatDesc *sd, char *param)
                age(a, sizeof(a), s->m.linked), age(b, sizeof(b), s->m.created),
                age(c, sizeof(c), s->m.suspect_since),
                age(d, sizeof(d), s->m.stale_mark));
+    if (last_decision[id][0])
+      send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+                 "S :    last decision (%s): %s",
+                 age(a, sizeof(a), last_decision_at[id]), last_decision[id]);
+  }
+  if (cli_serv(&me)) {
+    struct DLink *lp;
+
+    for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+      struct Client *p = lp->value.cptr;
+
+      if (p && IsServer(p))
+        send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "S :  peer %s: %s",
+                   cli_name(p), IsStoresCurrent(p) ? "claims C" : "no C");
+    }
   }
 }
+

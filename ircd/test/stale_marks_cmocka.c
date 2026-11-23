@@ -11,7 +11,12 @@
  *    read nor written, and does not count for the claim;
  *  - the row is written whole ("<linked> <created> <suspect_since>
  *    <stale_mark>"); one that does not parse is taken as absent;
- *  - STATS stale shows the limit, the claim and each store's marks.
+ *  - STATS stale shows the limit, the claim and each store's marks;
+ *  - a link coming up when none was linked ends isolation: a store whose
+ *    linked mark is stale becomes suspect (persisted, durably, before
+ *    the link's burst), whoever the peer is; suspect ends once it has
+ *    lasted longer than the limit; a direct peer's claim (C) is shown,
+ *    and a suspect store that meets one records it.
  */
 #include "config.h"
 
@@ -144,6 +149,37 @@ int send_reply(struct Client *to, int reply, ...)
 static void set_linked(int on)
 {
   me_serv.down = on ? &a_link : NULL;
+}
+
+/** A direct peer named @a name, claiming current or not. */
+static struct Client peer_cli;
+static struct Server peer_serv;
+static struct Client *peer(const char *name, int claims)
+{
+  memset(&peer_cli, 0, sizeof(peer_cli));
+  memset(&peer_serv, 0, sizeof(peer_serv));
+  peer_cli.cli_serv = &peer_serv;
+  snprintf(peer_cli.cli_name, sizeof(peer_cli.cli_name), "%s", name);
+  cli_status(&peer_cli) = STAT_SERVER;
+  if (claims)
+    SetStoresCurrent(&peer_cli);
+  return &peer_cli;
+}
+
+/** The link comes up (server_estab), then joins the down list. */
+static void link_up(struct Client *p)
+{
+  stale_marks_link_up(p);
+  a_link.value.cptr = p;
+  set_linked(1);
+}
+
+/** A store row with these marks. */
+static void put_md(time_t linked, time_t created, time_t since, time_t mark)
+{
+  snprintf(md_row, sizeof(md_row), "%ld %ld %ld %ld", (long)linked,
+           (long)created, (long)since, (long)mark);
+  md_has = 1;
 }
 
 static int setup(void **state)
@@ -321,6 +357,101 @@ static void stats_shows_the_marks(void **state)
   assert_non_null(strstr(report, "webpush: closed"));
 }
 
+/** Isolation ends with a stale store: suspect from now, its boundary the
+ * linked mark it had; linked is now; both on disk (durably) before the
+ * burst.  Whoever the peer is, a claim or not. */
+static void a_stale_store_becomes_suspect_when_isolation_ends(void **state)
+{
+  const struct stale_store *s;
+
+  put_md(T0 - 20 * DAY, T0 - 30 * DAY, 0, 0);
+  webpush_on = 0;
+  stale_marks_load();
+  CurrentTime = T0 + 5;
+  link_up(peer("services.example", 0));
+  s = stale_marks_store(STALE_STORE_METADATA);
+  assert_int_equal(s->m.suspect_since, T0 + 5);
+  assert_int_equal(s->m.stale_mark, T0 - 20 * DAY);
+  assert_int_equal(s->m.linked, T0 + 5);
+  assert_string_equal(md_row, "1700000005 1697408000 1700000005 1698272000");
+  assert_true(md_durable);
+  assert_int_equal(stale_state_of(&s->m, CurrentTime, stale_limit()),
+                   STALE_ST_SUSPECT);
+  assert_false(stale_marks_claim());
+}
+
+/** Within the limit, or not isolated: nobody becomes suspect.  An unknown
+ * store (no linked mark) becomes known. */
+static void a_fresh_or_linked_store_does_not(void **state)
+{
+  const struct stale_store *s;
+
+  put_md(T0 - 10 * DAY, T0 - 30 * DAY, 0, 0);
+  stale_marks_load();                         /* web push: unknown */
+  link_up(peer("hub.example", 1));
+  s = stale_marks_store(STALE_STORE_METADATA);
+  assert_int_equal(s->m.suspect_since, 0);
+  assert_int_equal(s->m.linked, T0);
+  assert_int_equal(stale_marks_store(STALE_STORE_WEBPUSH)->m.linked, T0);
+  assert_int_equal(stale_marks_store(STALE_STORE_WEBPUSH)->m.suspect_since, 0);
+
+  /* Already linked: a second link changes nothing, however old the mark
+   * reads (it is rewritten every minute while linked). */
+  put_md(T0 - 20 * DAY, T0 - 30 * DAY, 0, 0);
+  stale_marks_load();
+  set_linked(1);
+  md_puts = 0;
+  stale_marks_link_up(peer("other.example", 0));
+  assert_int_equal(stale_marks_store(STALE_STORE_METADATA)->m.suspect_since, 0);
+  assert_int_equal(md_puts, 0);
+}
+
+/** Suspect ends once it has lasted longer than the limit: the minute
+ * clears it, on disk too, and the store may be claimed again. */
+static void suspect_ends_after_the_limit(void **state)
+{
+  put_md(T0 - 60, T0 - 30 * DAY, T0 - 14 * DAY, T0 - 40 * DAY);
+  webpush_on = 0;
+  stale_marks_load();
+  set_linked(1);
+  stale_marks_tick();
+  assert_int_equal(stale_marks_store(STALE_STORE_METADATA)->m.suspect_since,
+                   T0 - 14 * DAY);
+  assert_false(stale_marks_claim());
+  CurrentTime = T0 + 1;
+  assert_true(stale_marks_claim());   /* the claim reads the clock */
+  stale_marks_tick();
+  assert_int_equal(stale_marks_store(STALE_STORE_METADATA)->m.suspect_since, 0);
+  assert_string_equal(md_row, "1700000001 1697408000 0 0");
+}
+
+/** A suspect store that meets a direct peer claiming current records it
+ * (the resync is not built yet): STATS shows the peer's claim and the
+ * decision. */
+static void a_suspect_store_records_a_current_peer(void **state)
+{
+  put_md(T0 - 20 * DAY, T0 - 30 * DAY, 0, 0);
+  webpush_on = 0;
+  stale_marks_load();
+  link_up(peer("hub.example", 1));
+  assert_int_equal(stale_state_of(&stale_marks_store(STALE_STORE_METADATA)->m,
+                                  CurrentTime, stale_limit()),
+                   STALE_ST_SUSPECT);
+  stale_report(&me, NULL, NULL);
+  assert_non_null(strstr(report, "metadata: suspect"));
+  assert_non_null(strstr(report, "peer hub.example: claims C"));
+  assert_non_null(strstr(report, "met hub.example, which claims C"));
+}
+
+/** STATS lists a direct peer that did not claim. */
+static void stats_lists_a_peer_without_a_claim(void **state)
+{
+  stale_marks_load();
+  link_up(peer("leaf.example", 0));
+  stale_report(&me, NULL, NULL);
+  assert_non_null(strstr(report, "peer leaf.example: no C"));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -332,6 +463,11 @@ int main(void)
     cmocka_unit_test_setup(a_closed_store_is_left_alone, setup),
     cmocka_unit_test_setup(the_claim_follows_the_open_stores, setup),
     cmocka_unit_test_setup(stats_shows_the_marks, setup),
+    cmocka_unit_test_setup(a_stale_store_becomes_suspect_when_isolation_ends, setup),
+    cmocka_unit_test_setup(a_fresh_or_linked_store_does_not, setup),
+    cmocka_unit_test_setup(suspect_ends_after_the_limit, setup),
+    cmocka_unit_test_setup(a_suspect_store_records_a_current_peer, setup),
+    cmocka_unit_test_setup(stats_lists_a_peer_without_a_claim, setup),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

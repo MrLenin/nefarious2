@@ -2396,3 +2396,13 @@ Each store that can come back with old data (metadata, web push) keeps
 the last time any server was linked to this one and when the store was
 first seen; "STATS stale" (operators) shows them, with what this server
 makes of them.
+
+A server that was split from every other server for longer than this
+(down, or running with no server link) marks those stores suspect when
+its first link comes back, whatever that link is, and they stay suspect
+for STALE_AFTER.  A server says its stores are current, with the flag C
+on the SERVER line of a link it makes or accepts, only when every store
+it has open has been seen linked within the limit, is older than the
+limit (a new server is never an authority) and is not suspect.  The
+flag is sent to the directly linked server only; other servers ignore
+it.

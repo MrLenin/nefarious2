@@ -503,6 +503,8 @@ void set_server_flags(struct Client *cptr, const char *flags)
     case 'H': SetHoldMark(cptr); break;
     case 'N': SetNickWriter(cptr); break;
     case 'S': SetStatusMsgAware(cptr); break;
+    case 'C': SetStoresCurrent(cptr); break;   /* hop 1 only: read for a
+                                                * direct link, never relayed */
     }
 }
 

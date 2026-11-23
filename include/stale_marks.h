@@ -54,7 +54,8 @@ enum stale_store_id {
 extern void stale_marks_load(void);
 
 /** The minute heartbeat: while a server is linked directly, every open
- * store's linked mark is now. */
+ * store's linked mark is now; a store suspect for longer than the limit
+ * stops being suspect. */
 extern void stale_marks_tick(void);
 
 /** The last direct server link went: linked is now. */
@@ -62,6 +63,15 @@ extern void stale_marks_link_lost(void);
 
 /** Shutdown, before the stores close: linked is now, while linked. */
 extern void stale_marks_shutdown(void);
+
+/** A server link comes up (server_estab, before it joins this server's
+ * links and before its burst): when no server was linked, isolation ends
+ * and every open store whose linked mark is stale becomes suspect
+ * (stale_isolation_end()), whoever the peer is; linked is now.  Both are
+ * on disk before this returns.  A suspect store that meets a peer that
+ * claimed its stores current (IsStoresCurrent) records it.
+ * @param[in] cptr The new direct link. */
+extern void stale_marks_link_up(struct Client *cptr);
 
 /** Is a server linked directly (cli_serv(&me)->down)? */
 extern int stale_marks_linked_now(void);

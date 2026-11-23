@@ -252,6 +252,11 @@ enum Flag
                                          flags.  A link without it gets the
                                          WALLCHOPS / WALLHOPS / WALLVOICES
                                          line it always did. */
+    FLAG_STORES_CURRENT,            /**< a DIRECT peer whose SERVER line
+                                         carried 'C': its stores are
+                                         current (stale_marks.h).  Sent
+                                         and read on the hop-1 handshake
+                                         only, never relayed. */
     FLAG_GOTID,                     /**< successful ident lookup achieved */
     FLAG_DOID,                      /**< I-lines say must use ident return */
     FLAG_NONL,                      /**< No \n in buffer */
@@ -1552,6 +1557,8 @@ struct Client {
 /** Return non-zero if the server relays status messages as tagged
  * PRIVMSG/NOTICE ('S'). */
 #define IsStatusMsgAware(x)     HasFlag(x, FLAG_STATUSMSG_AWARE)
+/** Did this direct peer claim its stores current ('C')? */
+#define IsStoresCurrent(x)      HasFlag(x, FLAG_STORES_CURRENT)
 /** Return non-zero if the client has an account stamp. */
 #define IsAccount(x)            HasFlag(x, FLAG_ACCOUNT)
 /** Return non-zero if the client has set mode +x (hidden host). */
@@ -1739,6 +1746,8 @@ struct Client {
 #define SetNickWriter(x)        SetFlag(x, FLAG_NICKWRITER)
 /** Mark a server as relaying status messages as tagged PRIVMSG/NOTICE. */
 #define SetStatusMsgAware(x)    SetFlag(x, FLAG_STATUSMSG_AWARE)
+/** Mark a direct peer as claiming its stores current. */
+#define SetStoresCurrent(x)     SetFlag(x, FLAG_STORES_CURRENT)
 /** Mark a client as having an account stamp. */
 #define SetAccount(x)           SetFlag(x, FLAG_ACCOUNT)
 /** Mark a client as having mode +x (hidden host). */

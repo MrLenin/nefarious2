@@ -55,6 +55,7 @@
 #include "s_misc.h"
 #include "s_user.h"
 #include "send.h"
+#include "stale_marks.h"
 #include "shun.h"
 #include "struct.h"
 #include "sys.h"
@@ -157,16 +158,21 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
      *               N=the one writer of its session users' nicks (BX W),
      *                 always: both ends of a route must agree,
      *               S=status messages relayed as PRIVMSG/NOTICE marked
-     *                 ,P<status> (always).
+     *                 ,P<status> (always),
+     *               C=this server's stores are current
+     *                 (stale_marks_claim(); decided here, before
+     *                 stale_marks_link_up() below changes anything for
+     *                 this link; hop 1 only, never relayed).
      *  Legacy peers ignore unknown flag chars (set_server_flags has no
      *  default in its switch).
      */
-    sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNS :%s",
+    sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNS%s :%s",
 		  cli_name(&me), cli_serv(&me)->timestamp,
 		  cli_serv(cptr)->timestamp, MAJOR_PROTOCOL, NumServCap(&me),
 		  feature_bool(FEAT_HUB) ? "h" : "",
                   feature_bool(FEAT_OPLEVELS) ? "o" : "",
                   holdmark ? "H" : "",
+                  stale_marks_claim() ? "C" : "",
 		  *(cli_info(&me)) ? cli_info(&me) : "IRCers United");
     if (holdmark)
       SetHoldMarkSent(cptr);
@@ -214,6 +220,9 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
   }
 
   sendto_opmask_butone(acptr, SNO_OLDSNO, "Link with %s established.", inpath);
+  /* Before it joins our links and before its burst: isolation may end
+   * here, and a stale store becomes suspect (on disk) first. */
+  stale_marks_link_up(cptr);
   cli_serv(cptr)->up = &me;
   cli_serv(cptr)->updown = add_dlink(&(cli_serv(&me))->down, cptr);
   sendto_opmask_butone(0, SNO_NETWORK, "Net junction: %s %s", cli_name(&me),
