@@ -442,14 +442,15 @@ int metadata_meta_get(const char *name, char *out, size_t outsz)
 
 /** The first target name of @a cf at or after the key @a seek (@a slen
  * bytes; 0: from the first), as stored (folded), into @a out.
- * @return 1 found, 0 none, -1 error or a name too long for @a out. */
+ * @return 1 found, 2 found but longer than @a out holds (@a out has its
+ *   first outsz-1 bytes), 0 none, -1 error. */
 static int first_target_from(struct db_cf *cf, const char *seek, size_t slen,
                              char *out, size_t outsz)
 {
   struct db_iter *it = db_iter_open(metadata_db_env, cf, /*snap=*/NULL);
   const char *k;
   size_t klen, nlen;
-  int rc;
+  int rc, whole = 1;
 
   if (!it)
     return -1;
@@ -462,14 +463,23 @@ static int first_target_from(struct db_cf *cf, const char *seek, size_t slen,
   for (nlen = 0; nlen < klen && k[nlen] != KEY_SEP; nlen++)
     ;
   if (nlen >= outsz) {
-    /* Longer than any name: stand in its first outsz-1 bytes, which sort
-     * at or before it (the caller skips it as not an account). */
     nlen = outsz - 1;
+    whole = 0;
   }
   memcpy(out, k, nlen);
   out[nlen] = '\0';
   db_iter_close(it);
-  return 1;
+  return whole ? 1 : 2;
+}
+
+/** Does the seek key @a a (@a alen bytes) sort strictly before @a b (@a
+ * blen bytes), as the store compares keys (bytes, unsigned; a prefix
+ * first)? */
+static int seek_before(const char *a, size_t alen, const char *b, size_t blen)
+{
+  int c = memcmp(a, b, alen < blen ? alen : blen);
+
+  return c < 0 || (c == 0 && alen < blen);
 }
 
 /** See include/metadata.h.  Both column families hold a name's rows under
@@ -477,7 +487,11 @@ static int first_target_from(struct db_cf *cf, const char *seek, size_t slen,
  * "N\x01" (no name holds a control byte), so each step is one seek per
  * family, the smaller of the two names found the next one.  Channel rows
  * live in the same families and are skipped (they all sort before the
- * first account, so a whole sweep passes them once). */
+ * first account, so a whole sweep passes them once).  A stored name
+ * longer than CHANNELLEN (no name is) is stepped over whole, with every
+ * other name sharing its first CHANNELLEN bytes: the next seek is the
+ * smallest key after every key that starts with those bytes.  Every step
+ * seeks strictly further than the one before, or the listing ends. */
 int metadata_accounts_after(const char *after, char out[][ACCOUNTLEN + 1],
                             int max)
 {
@@ -496,24 +510,57 @@ int metadata_accounts_after(const char *after, char out[][ACCOUNTLEN + 1],
   }
   while (n < max) {
     char a[CHANNELLEN + 1], b[CHANNELLEN + 1];
+    char npos[CHANNELLEN + 2];
     const char *next;
     int ra = first_target_from(metadata_cf, pos, plen, a, sizeof(a));
     int rb = first_target_from(metadata_clock_cf, pos, plen, b, sizeof(b));
-    size_t nlen;
+    int whole;
+    size_t nlen, nplen;
 
     if (ra < 0 || rb < 0)
       break;
     if (!ra && !rb)
       break;
-    next = !ra ? b : !rb ? a : (strcmp(a, b) <= 0 ? a : b);
+    if (!rb) {
+      next = a;
+      whole = ra == 1;
+    } else if (!ra) {
+      next = b;
+      whole = rb == 1;
+    } else {
+      int c = strcmp(a, b);
+
+      /* Equal first bytes: a whole name sorts before a longer one. */
+      if (c < 0 || (c == 0 && ra == 1)) {
+        next = a;
+        whole = ra == 1;
+      } else {
+        next = b;
+        whole = rb == 1;
+      }
+    }
     nlen = strlen(next);
-    if (nlen > CHANNELLEN)
-      break;
-    if (next[0] && !strchr("#&+!", next[0]) && nlen <= ACCOUNTLEN)
-      memcpy(out[n++], next, nlen + 1);
-    memcpy(pos, next, nlen);
-    pos[nlen] = '\x01';
-    plen = nlen + 1;
+    if (whole) {
+      if (next[0] && !strchr("#&+!", next[0]) && nlen <= ACCOUNTLEN)
+        memcpy(out[n++], next, nlen + 1);
+      memcpy(npos, next, nlen);
+      npos[nlen] = '\x01';
+      nplen = nlen + 1;
+    } else {
+      /* Past every key starting with these bytes: the last byte that is
+       * not 0xff, plus one, ends the seek key.  None: nothing sorts after
+       * them, the listing is over. */
+      for (nplen = nlen; nplen > 0 && (unsigned char)next[nplen - 1] == 0xff; nplen--)
+        ;
+      if (nplen == 0)
+        break;
+      memcpy(npos, next, nplen);
+      npos[nplen - 1] = (char)((unsigned char)npos[nplen - 1] + 1);
+    }
+    if (plen && !seek_before(pos, plen, npos, nplen))
+      break;   /* no progress: never seek the same place twice */
+    memcpy(pos, npos, nplen);
+    plen = nplen;
   }
   return n;
 }

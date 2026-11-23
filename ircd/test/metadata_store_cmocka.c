@@ -514,6 +514,38 @@ static void the_accounts_are_listed_in_order(void **state)
   assert_string_equal(out[0], "bob");
 }
 
+/** A stored name longer than any name (a row no build of ours writes, but
+ * one the store can hold) is stepped over whole: the listing goes on to
+ * the names after it and ends, in either column family, whatever byte
+ * follows the part of it that fits a name. */
+static void a_name_longer_than_any_is_stepped_over(void **state)
+{
+  char out[16][ACCOUNTLEN + 1];
+  char longname[CHANNELLEN + 60], longer[CHANNELLEN + 60];
+  int n;
+
+  memset(longname, 'm', CHANNELLEN + 50);
+  longname[CHANNELLEN + 50] = '\0';
+  memset(longer, 'n', CHANNELLEN);
+  memset(longer + CHANNELLEN, '\xff', 40);    /* past the cut: 0xff bytes */
+  longer[CHANNELLEN + 40] = '\0';
+  put_value("amy", "k", "T0|x");
+  put_value(longname, "k", "T0|x");
+  put_clock(longer, "k", 1000, 1);
+  put_value("zed", "k", "T0|x");
+  put_clock("zoe", "k", 1000, 1);
+
+  n = metadata_accounts_after("", out, 16);
+  assert_int_equal(n, 3);
+  assert_string_equal(out[0], "amy");
+  assert_string_equal(out[1], "zed");
+  assert_string_equal(out[2], "zoe");
+  n = metadata_accounts_after("amy", out, 1);
+  assert_int_equal(n, 1);
+  assert_string_equal(out[0], "zed");
+  assert_int_equal(metadata_accounts_after("zoe", out, 16), 0);
+}
+
 /** Forgetting a key removes its value row and its clock row outright (no
  * tombstone); the account's other keys stay. */
 static void a_forgotten_key_leaves_no_trace(void **state)
@@ -557,6 +589,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_clear_floor_lives_at_least_the_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marks_row_lives_in_the_default_family, setup, teardown),
     cmocka_unit_test_setup_teardown(the_accounts_are_listed_in_order, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_name_longer_than_any_is_stepped_over, setup, teardown),
     cmocka_unit_test_setup_teardown(a_forgotten_key_leaves_no_trace, setup, teardown),
   };
 
