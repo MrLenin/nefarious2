@@ -4430,6 +4430,57 @@ int history_redact_watermark_set(uint64_t ms)
   return rc == DB_OK ? 0 : -1;
 }
 
+int history_redact_record_put(const char *target, const char *parent_msgid,
+                              const char *redact_msgid, uint64_t time_ms,
+                              const char *sender, const char *account,
+                              const char *reason)
+{
+  struct db_writebatch *wb;
+  struct rdx_val rv;
+  unsigned char rkey[RDX_KEY_MAX];
+  char rval[RDX_VAL_MAX];
+  uint64_t life_ms = history_redact_lifetime_s() * 1000ULL;
+  uint64_t now_ms = (uint64_t)time(NULL) * 1000ULL;
+  int rkl, rvl, rc;
+
+  if (!history_available || !history_cf_redact || !target || !parent_msgid)
+    return -1;
+  if (life_ms && now_ms > life_ms && time_ms < now_ms - life_ms)
+    return 1;                     /* the next pass would delete it */
+  memset(&rv, 0, sizeof rv);
+  ircd_strncpy(rv.target, target, sizeof rv.target);
+  ircd_strncpy(rv.parent_msgid, parent_msgid, sizeof rv.parent_msgid);
+  ircd_strncpy(rv.sender, sender ? sender : "", sizeof rv.sender);
+  ircd_strncpy(rv.account, account ? account : "", sizeof rv.account);
+  ircd_strncpy(rv.reason, reason ? reason : "", sizeof rv.reason);
+  rkl = rdx_key_build(rkey, sizeof rkey, time_ms, redact_msgid);
+  rvl = rdx_val_pack(rval, sizeof rval, &rv);
+  if (rkl < 0 || rvl < 0)
+    return -1;
+  wb = db_writebatch_new(history_db_env);
+  if (!wb)
+    return -1;
+  rc = db_writebatch_put(wb, history_cf_redact, rkey, (size_t)rkl, rval, (size_t)rvl);
+  if (rc == DB_OK)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  return rc == DB_OK ? 0 : -1;
+}
+
+int history_row_past_retention(uint64_t ms)
+{
+  int days = feature_int(FEAT_CHATHISTORY_RETENTION);
+  uint64_t span, now_ms;
+
+  if (days <= 0)
+    return 0;
+  /* The age-out's own cutoff (history_trim.c, retention_cutoff_ms), on
+   * its clock (history_trim_tick): rows strictly older go. */
+  span = (uint64_t)days * 86400ULL * 1000ULL;
+  now_ms = (uint64_t)time(NULL) * 1000ULL;
+  return now_ms > span && ms < now_ms - span;
+}
+
 int history_pm_target_has_sessid(const char *target, const char *sessid)
 {
   struct HistoryMessage *messages = NULL;

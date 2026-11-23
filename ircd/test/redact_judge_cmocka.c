@@ -56,6 +56,12 @@ static int lookup_fails;        /* the store cannot be read */
 static int no_store;            /* this server keeps no history */
 static int fed_answer = -1;     /* start_redact_fed_query()'s answer */
 static int fed_queries;
+static int past_retention;      /* history_row_past_retention()'s answer */
+static int records_put;         /* history_redact_record_put() calls */
+static struct {
+  char target[32], parent[32], redact[32], sender[64], account[32], reason[64];
+  uint64_t time_ms;
+} record;                       /* the last record put */
 
 int history_is_available(void)
 {
@@ -122,6 +128,28 @@ int history_store_message(const char *msgid, const char *timestamp,
   (void)owner;
   assert_int_equal(type, HISTORY_REDACT);
   stored_rows++;
+  return 0;
+}
+
+int history_row_past_retention(uint64_t ms)
+{
+  (void)ms;
+  return past_retention;
+}
+
+int history_redact_record_put(const char *target, const char *parent_msgid,
+                              const char *redact_msgid, uint64_t time_ms,
+                              const char *sender, const char *account,
+                              const char *reason)
+{
+  records_put++;
+  snprintf(record.target, sizeof record.target, "%s", target);
+  snprintf(record.parent, sizeof record.parent, "%s", parent_msgid);
+  snprintf(record.redact, sizeof record.redact, "%s", redact_msgid);
+  snprintf(record.sender, sizeof record.sender, "%s", sender);
+  snprintf(record.account, sizeof record.account, "%s", account);
+  snprintf(record.reason, sizeof record.reason, "%s", reason);
+  record.time_ms = time_ms;
   return 0;
 }
 
@@ -214,6 +242,8 @@ static int reset(void **state)
   row_stored = row_live = 0;
   redacted_rows = stored_rows = live_lookups = raw_lookups = 0;
   lookup_fails = fails_sent = no_store = fed_queries = 0;
+  past_retention = records_put = 0;
+  memset(&record, 0, sizeof record);
   fed_answer = -1;
   last_fail[0] = '\0';
   return 0;
@@ -259,6 +289,53 @@ static void catchup_row_leaves_previous_incarnation_alone(void **state)
   assert_int_equal(d, RDX_ROW_SKIP_ORPHAN);
   assert_int_equal(redacted_rows, 0);
   assert_int_equal(stored_rows, 1);   /* the tombstone */
+  assert_int_equal(records_put, 0);   /* the row's store writes its record */
+  free(ch);
+}
+
+/* A catch-up row older than this store's own message retention, for a
+ * message this store does not hold: no tombstone (the next trim pass
+ * would delete it again, and a page could show it until then), only the
+ * redaction record, whole, for this store to pass on to a server that
+ * asks it later.  Nobody is shown it. */
+static void catchup_orphan_past_retention_keeps_the_record_alone(void **state)
+{
+  struct Channel *ch = calloc(1, sizeof(*ch) + 8);  /* chname[] runs on */
+  int d;
+
+  (void)state;
+  assert_non_null(ch);
+  strcpy(ch->chname, "#c");
+  past_retention = 1;
+  d = redact_apply_row(NULL, ch, "m1", "r1", 1700000000123ULL, "why",
+                       "n!u@h", "acct", 0);
+  assert_int_equal(d, RDX_ROW_SKIP_ORPHAN);
+  assert_int_equal(stored_rows, 0);
+  assert_int_equal(records_put, 1);
+  assert_string_equal(record.target, "#c");
+  assert_string_equal(record.parent, "m1");
+  assert_string_equal(record.redact, "r1");
+  assert_int_equal(record.time_ms, 1700000000123ULL);
+  assert_string_equal(record.sender, "n!u@h");
+  assert_string_equal(record.account, "acct");
+  assert_string_equal(record.reason, "why");
+
+  /* No reason, no account: the record says so with empty fields. */
+  d = redact_apply_row(NULL, ch, "m2", "r2", 1700000000456ULL, NULL,
+                       "n!u@h", "", 0);
+  assert_int_equal(d, RDX_ROW_SKIP_ORPHAN);
+  assert_int_equal(stored_rows, 0);
+  assert_int_equal(records_put, 2);
+  assert_string_equal(record.account, "");
+  assert_string_equal(record.reason, "");
+
+  /* +P keeps no tombstone, and no record either (as before). */
+  ch->mode.exmode |= EXMODE_NOSTORAGE;
+  d = redact_apply_row(NULL, ch, "m3", "r3", 1700000000789ULL, NULL,
+                       "n!u@h", "", 0);
+  assert_int_equal(d, RDX_ROW_SKIP_ORPHAN);
+  assert_int_equal(records_put, 2);
+  assert_int_equal(stored_rows, 0);
   free(ch);
 }
 
@@ -322,6 +399,7 @@ int main(void)
     cmocka_unit_test_setup(live_row_is_applied, reset),
     cmocka_unit_test_setup(previous_incarnation_row_is_an_orphan, reset),
     cmocka_unit_test_setup(catchup_row_leaves_previous_incarnation_alone, reset),
+    cmocka_unit_test_setup(catchup_orphan_past_retention_keeps_the_record_alone, reset),
     cmocka_unit_test_setup(local_redact_refused_when_the_row_cannot_be_read, reset),
     cmocka_unit_test_setup(local_redact_busy_when_the_lookup_is_refused, reset),
   };

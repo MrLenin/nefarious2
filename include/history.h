@@ -743,6 +743,20 @@ extern int history_redact_watermark_set(uint64_t ms);
  * CHATHISTORY_REDACT_RETENTION, CHATHISTORY_RETENTION and STALE_AFTER.
  * The trim deletes older records once per maintenance pass. */
 extern uint64_t history_redact_lifetime_s(void);
+/* Keep a redaction's record alone, with no REDACT row: what a catch-up
+ * keeps of a redaction older than this store's message retention for a
+ * message it does not hold, so it can pass the redaction on.  Fields as
+ * in the record (redact_index.h); "" for no account or reason.
+ * @return 0 kept (a repeat is the same key), 1 not kept: older than the
+ * record's own lifetime, the next pass would delete it; -1 failed. */
+extern int history_redact_record_put(const char *target, const char *parent_msgid,
+                                     const char *redact_msgid, uint64_t time_ms,
+                                     const char *sender, const char *account,
+                                     const char *reason);
+/* Is a row of time @a ms (epoch ms) older than this store's message
+ * retention: one the trim's age-out deletes at its next pass?  0 with
+ * unlimited retention. */
+extern int history_row_past_retention(uint64_t ms);
 
 /** Query context messages (reactions, redacts) for a set of parent msgids.
  * Looks up the reply index to find TAGMSG(+draft/react) and REDACT events

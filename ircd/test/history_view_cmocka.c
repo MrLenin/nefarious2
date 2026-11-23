@@ -654,6 +654,55 @@ static void a_trimmed_redaction_keeps_its_catchup_record(void **state)
   assert_int_equal(history_redact_watermark_get(), 1234);
 }
 
+/** What a catch-up keeps of a redaction older than this store's message
+ * retention, for a message it does not hold: the record alone -- no
+ * REDACT row, so no tombstone for the trim to delete again or a page to
+ * show -- scanned back whole for the next server that asks.  Not even
+ * that once the record is past its own lifetime: the next pass would
+ * delete it. */
+static void a_catchup_record_alone_is_kept_for_its_lifetime(void **state)
+{
+  struct HistoryMessage *m = NULL;
+  struct RdxSeen seen;
+  const uint64_t t = BASE_SEC * 1000ULL + 5;    /* 2023 */
+
+  (void)state;
+  /* Past retention: older than the age-out's cutoff, never with
+   * unlimited retention. */
+  assert_int_equal(history_row_past_retention(t), 0);
+  retention_days = 1;
+  assert_int_equal(history_row_past_retention(t), 1);
+  assert_int_equal(history_row_past_retention((uint64_t)time(NULL) * 1000ULL), 0);
+
+  redact_days = 20000;
+  assert_int_equal(history_redact_record_put(TARGET, "row0000005", "redX", t,
+                                             "op!user@host", "", "why"), 0);
+  assert_int_equal(rdx_scan(&seen), 1);
+  assert_int_equal(seen.time_ms, t);
+  assert_string_equal(seen.redact_msgid, "redX");
+  assert_string_equal(seen.v.target, TARGET);
+  assert_string_equal(seen.v.parent_msgid, "row0000005");
+  assert_string_equal(seen.v.sender, "op!user@host");
+  assert_string_equal(seen.v.account, "");
+  assert_string_equal(seen.v.reason, "why");
+  /* No row: nothing to page, nothing for the trim, no tombstone. */
+  assert_int_equal(history_lookup_message(TARGET, "redX", &m), 1);
+  assert_null(m);
+  assert_int_equal(history_message_is_redacted(TARGET, "row0000005"), 0);
+  /* The same record again (a catch-up round re-reads its slack): one. */
+  assert_int_equal(history_redact_record_put(TARGET, "row0000005", "redX", t,
+                                             "op!user@host", "", "why"), 0);
+  assert_int_equal(rdx_scan(&seen), 1);
+
+  /* Automatic lifetime: 14 days; a 2023 record is past it. */
+  redact_days = 0;
+  assert_int_equal(history_redact_record_put(TARGET, "row0000006", "redY", t + 1,
+                                             "op!user@host", "acct", ""), 1);
+  assert_int_equal(rdx_scan(&seen), 1);
+  assert_string_equal(seen.redact_msgid, "redX");
+  retention_days = 0;
+}
+
 /** Is the walk at its first row?  (And, while it is, nothing else.) */
 static int meet_inside(struct Meet *meet)
 {
@@ -845,6 +894,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_trimmed_redaction_still_hides_in_the_view,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_trimmed_redaction_keeps_its_catchup_record,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_catchup_record_alone_is_kept_for_its_lifetime,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_worker_walk_returns_what_the_main_thread_walk_did,
                                     case_setup, case_teardown),

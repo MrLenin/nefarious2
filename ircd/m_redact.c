@@ -468,7 +468,8 @@ int redact_row_judge(const char *target, const char *msgid)
  * - a message this store holds: the row annotates it (APPLY);
  * - a message this store does not hold (it never reached it, or the trim
  *   evicted it), an orphan: the row is kept as a TOMBSTONE (user decision
- *   2026-11-08), never in a +P channel -- see below;
+ *   2026-11-08), never in a +P channel -- see below; and one older than
+ *   this store's message retention keeps only the redaction's record;
  * - a repeat (two servers or two users redacting the same message, or a
  *   catch-up re-reading one already applied or tombstoned) stores no
  *   second row;
@@ -532,6 +533,7 @@ int redact_apply_row(struct Client *src, struct Channel *chptr,
     char sender[HISTORY_SENDER_LEN];
     char redact_content[512];
     char owner[HTC_OWNER_MAX];
+    const char *account;
 
     /* Redact message: strip content but keep entry for context */
     if (d == RDX_ROW_APPLY)
@@ -566,11 +568,24 @@ int redact_apply_row(struct Client *src, struct Channel *chptr,
     } else
       history_owner_of(owner, sizeof(owner), src);
 
-    history_store_message(redact_msgid, timestamp, target, NULL, sender,
-                          account_str ? account_str
-                          : ((cli_user(src) && cli_user(src)->account[0])
-                             ? cli_user(src)->account : ""),
-                          HISTORY_REDACT, redact_content, NULL, owner);
+    account = account_str ? account_str
+              : ((cli_user(src) && cli_user(src)->account[0])
+                 ? cli_user(src)->account : "");
+
+    /* A tombstone older than this store's own message retention (a
+     * catch-up row from a server that keeps redaction records longer than
+     * this one keeps messages): the next trim pass would delete it again,
+     * and a page could show it until then.  The redaction's record alone
+     * is kept, for its own lifetime, so this store passes the redaction on
+     * to a server that asks it later.  An APPLY is stored whatever its
+     * age: the message it hides is still here until the trim takes both. */
+    if (d == RDX_ROW_SKIP_ORPHAN && history_row_past_retention(time_ms))
+      history_redact_record_put(target, msgid, redact_msgid, time_ms, sender,
+                                account, reason ? reason : "");
+    else
+      history_store_message(redact_msgid, timestamp, target, NULL, sender,
+                            account, HISTORY_REDACT, redact_content, NULL,
+                            owner);
   }
 
   /* Show it to the channel's members under the event's msgid and time */

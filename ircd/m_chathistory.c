@@ -5350,8 +5350,10 @@ static void add_fed_redact(struct FedRequest *req, const struct rdx_reply *rr)
  *   store holds its message and has not applied it (redact_apply_row,
  *   rdx_row_decide).  An orphan (a message this store does not hold: it
  *   never reached it, or the trim evicted it) is stored as a tombstone
- *   (redact_apply_row says why; none in a +P channel, logged "+P skipped")
- *   and shown to no client: no member here saw its message.  A redaction
+ *   (redact_apply_row says why; none in a +P channel, logged "+P skipped";
+ *   one older than this store's message retention keeps only its record,
+ *   counted with the tombstones) and shown to no client: no member here
+ *   saw its message.  A redaction
  *   applied or tombstoned already, live or by an
  *   earlier round, is neither stored nor shown: every round re-reads from
  *   the watermark less a slack.
