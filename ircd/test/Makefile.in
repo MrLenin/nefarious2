@@ -992,13 +992,14 @@ history_view_cmocka: $(HISTORY_VIEW_CMOCKA_OBJS)
 # chathistory_search_job tests - the federated SEARCH responder's job
 # (CH Q <target> S): what ms_chathistory() copies into it, and what
 # search_job_done() sends -- the rows and E, T, E 0 U, or nothing once
-# the asking server has left.  Built as auth_recheck is: the real
+# the asking server has left; and a client's own SEARCH in=<target>, the
+# same job owned by the client (with the real ../store_job_client.o).  Built as auth_recheck is: the real
 # m_chathistory.c, included and garbage-collected, here with the real
 # ../store_job.o; the thread pool, the store and the rest of the ircd are
 # the test's.  -Wno-comment and -Wno-unused: m_chathistory.c under -Wall
 # (the ircd's own build has none).
 CHATHISTORY_SEARCH_JOB_CMOCKA_OBJS = chathistory_search_job_cmocka.o \
-	../store_job.o ../chathistory_merge.o ../chathistory_ref.o \
+	../store_job.o ../store_job_client.o ../chathistory_merge.o ../chathistory_ref.o \
 	../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o ../stale.o
 chathistory_search_job_cmocka.o: ${srcdir}/chathistory_search_job_cmocka.c ../m_chathistory.c
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_search_job_cmocka.c

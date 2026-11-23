@@ -15,7 +15,14 @@
  *    and was filled; E <reqid> 0 U when the store could not be read;
  *    nothing at all when the asking server has left;
  *  - the handles: the view and the presence filter given back once,
- *    whichever of those happened.
+ *    whichever of those happened;
+ *  - a client's own SEARCH in=<target> (m_search, search_in_start): the
+ *    same job owned by the client, its input held until the answer; the
+ *    answer under the SEARCH line's label, to that client only -- nothing
+ *    to one that left, nor to the next connection on its descriptor; a
+ *    job queued when its client leaves never runs; a job the waiting list
+ *    refuses is answered FAIL TEMPORARILY_UNAVAILABLE at once; the hold
+ *    ends on every path, and done() runs once.
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as auth_recheck_cmocka does s_auth.c), so
@@ -60,6 +67,9 @@ static struct Client other;       /**< what its numeric names after it left */
 static struct Client requester;   /**< the user the SEARCH is for, CDAAB */
 static struct User requester_user;
 static struct Client *origin_now; /**< what FindNServer("CD") finds */
+static struct Client asker;       /**< a local user (below) */
+static void client_setup(void);
+static void fed_setup(int on);
 
 struct Client *FindNServer(const char *numeric)
 {
@@ -96,7 +106,16 @@ static int muted;
 void log_thread_mute(int on) { muted = on; }
 int log_thread_muted(void) { return muted; }
 int feature_int(enum Feature feat) { return 100; }  /* CHATHISTORY_MAX */
-int feature_bool(enum Feature feat) { return 0; }
+static int features_on;           /**< labeled-response and batch on */
+static int federation_on;         /**< CHATHISTORY_FEDERATION on */
+int feature_bool(enum Feature feat)
+{
+  if (feat == FEAT_CAP_labeled_response || feat == FEAT_CAP_batch)
+    return features_on;
+  if (feat == FEAT_CHATHISTORY_FEDERATION)
+    return federation_on;
+  return 0;
+}
 
 /* ---- what the server sends ---- */
 
@@ -149,6 +168,15 @@ static struct {
   void *result;
 } task;
 static int tasks;                 /**< thread_pool_submit() calls */
+/** Every task submitted and not yet delivered (deliver_all()). */
+#define PENDING_MAX 16
+static struct {
+  thread_pool_work_func work;
+  void *arg;
+  thread_pool_callback cb;
+  void *ctx;
+} pending[PENDING_MAX];
+static int npending;
 
 int thread_pool_is_running(void) { return pool_on; }
 int thread_pool_workers(void) { return pool_on ? 4 : 0; }
@@ -161,7 +189,24 @@ int thread_pool_submit(thread_pool_work_func work, void *arg,
   task.arg = arg;
   task.cb = cb;
   task.ctx = ctx;
+  assert_true(npending < PENDING_MAX);
+  pending[npending].work = work;
+  pending[npending].arg = arg;
+  pending[npending].cb = cb;
+  pending[npending].ctx = ctx;
+  npending++;
   return 0;
+}
+
+/** The worker and the main loop for every task still in the pool, in
+ * the order they were submitted. */
+static void deliver_all(void)
+{
+  int i, n = npending;
+
+  npending = 0;
+  for (i = 0; i < n; i++)
+    pending[i].cb(pending[i].work(pending[i].arg), pending[i].ctx);
 }
 
 /** The job the last line put in the pool. */
@@ -366,7 +411,7 @@ struct PresenceQueryFilter *presence_query_filter_open(struct Client *sptr,
                                                        int ops_override,
                                                        int *rc)
 {
-  assert_ptr_equal(sptr, &requester);
+  assert_true(sptr == &requester || sptr == &asker);
   assert_int_equal(ops_override, 0);
   snprintf(presence_target, sizeof(presence_target), "%s", target);
   if (pf_open_fails) {
@@ -394,6 +439,280 @@ void presence_query_filter_close(struct PresenceQueryFilter *pf)
     assert_ptr_equal(pf, the_pf);
     pf_closes++;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* A local client's own SEARCH                                         */
+/* ------------------------------------------------------------------ */
+
+#define ASKER_FD 12
+
+struct Client *LocalClientArray[MAXCONNECTIONS];
+
+/* asker: a local user, numeric ABAAC, on #chan (declared above) */
+static struct Connection asker_con;
+static struct User asker_user;
+static struct Client successor;   /**< the next connection on its descriptor */
+static struct Connection successor_con;
+static struct User successor_user;
+static struct Channel chan;       /**< #chan */
+static struct Membership member;
+static struct Client *resumed_client;
+static int resumes;
+static int pf_filter_calls;       /**< presence_filter_messages() calls */
+static int pf_filter_drops;       /**< it drops the oldest row this many times */
+
+/** A line sent to a local client. */
+#define SENT_MAX 64
+static struct {
+  struct Client *to;
+  char *text;
+} sent[SENT_MAX];
+static int nsent;
+
+/** labeled_answer_begin() / _end(): what the answer was sent under. */
+static int answers_begun, answers_ended;
+static char answer_label[64];
+
+static void client_make(struct Client *cptr, struct Connection *con,
+                        struct User *user, const char *nick, const char *yxx)
+{
+  memset(cptr, 0, sizeof(*cptr));
+  memset(con, 0, sizeof(*con));
+  memset(user, 0, sizeof(*user));
+  cli_connect(cptr) = con;
+  con_client(con) = cptr;
+  cli_from(cptr) = cptr;          /* MyConnect */
+  cli_status(cptr) = STAT_USER;
+  cli_user(cptr) = user;
+  user->server = &me;
+  strcpy(cli_name(cptr), nick);
+  strcpy(cli_yxx(cptr), yxx);
+  cli_fd(cptr) = ASKER_FD;
+  FlagSet(cli_active(cptr), CAP_SOJU_SEARCH);
+  FlagSet(cli_active_own(cptr), CAP_BATCH);
+  FlagSet(cli_active_own(cptr), CAP_LABELEDRESP);
+  LocalClientArray[ASKER_FD] = cptr;
+}
+
+static void client_setup(void)
+{
+  memset(LocalClientArray, 0, sizeof(LocalClientArray));
+  client_make(&asker, &asker_con, &asker_user, "ann", "AAC");
+  memset(&successor, 0, sizeof(successor));
+  LocalClientArray[ASKER_FD] = &asker;
+  memset(&chan, 0, sizeof(chan));
+  strcpy(chan.chname, "#Chan");
+  memset(&member, 0, sizeof(member));
+  resumed_client = NULL;
+  resumes = 0;
+  features_on = federation_on = 0;
+  pf_filter_calls = pf_filter_drops = 0;
+  nsent = 0;
+  answers_begun = answers_ended = 0;
+  answer_label[0] = '\0';
+  fed_setup(0);
+}
+
+void client_input_resume(struct Client *cptr)
+{
+  resumed_client = cptr;
+  resumes++;
+}
+
+struct Channel *hSeekChannel(const char *name)
+{
+  return ircd_strcmp(name, "#chan") ? NULL : &chan;
+}
+
+struct Membership *find_member_link(struct Channel *chptr, const struct Client *cptr)
+{
+  return (chptr == &chan && cptr == &asker) ? &member : NULL;
+}
+
+static void sent_keep(struct Client *to, const char *text)
+{
+  assert_true(nsent < SENT_MAX);
+  sent[nsent].to = to;
+  sent[nsent].text = strdup(text);
+  nsent++;
+}
+
+void sendrawto_one(struct Client *to, const char *pattern, ...)
+{
+  char buf[1024];
+  va_list vl;
+
+  va_start(vl, pattern);
+  ircd_vsnprintf(0, buf, sizeof(buf), pattern, vl);
+  va_end(vl);
+  sent_keep(to, buf);
+}
+
+/** A standard reply: under the connection's label while it is pending,
+ * as send.c sends one. */
+void send_fail(struct Client *to, const char *command, const char *code,
+               const char *context, const char *description)
+{
+  char buf[512];
+
+  if (cli_label(to)[0] && !cli_label_responded(to)) {
+    snprintf(buf, sizeof(buf), "@label=%s FAIL %s %s %s :%s", cli_label(to),
+             command, code, context, description);
+    cli_label_responded(to) = 1;
+  } else
+    snprintf(buf, sizeof(buf), "FAIL %s %s %s :%s", command, code, context,
+             description);
+  sent_keep(to, buf);
+}
+
+/* The labeled-answer helpers (send.c), as far as the label goes: the
+ * connection's own label set aside, the answer's put in its place, an ACK
+ * when nothing carried it, the connection's own put back. */
+void labeled_answer_take(struct Client *sptr, char *label, size_t size)
+{
+  label[0] = '\0';
+  if (cli_label(sptr)[0] && !cli_label_responded(sptr)) {
+    snprintf(label, size, "%s", cli_label(sptr));
+    cli_label_responded(sptr) = 1;
+  }
+}
+
+void labeled_answer_begin(struct Client *sptr, const char *label, int lines,
+                          struct LabeledAnswer *st)
+{
+  answers_begun++;
+  assert_int_equal(lines, 0);      /* the search batch carries the label */
+  snprintf(answer_label, sizeof(answer_label), "%s", label);
+  memcpy(st->label, cli_label(sptr), sizeof(st->label));
+  st->responded = cli_label_responded(sptr);
+  snprintf(cli_label(sptr), sizeof(st->label), "%s", label);
+  cli_label_responded(sptr) = 0;
+  st->batch = 0;
+}
+
+void labeled_answer_end(struct Client *sptr, struct LabeledAnswer *st)
+{
+  char buf[128];
+
+  answers_ended++;
+  if (cli_label(sptr)[0] && !cli_label_responded(sptr)) {
+    snprintf(buf, sizeof(buf), "@label=%s ACK", cli_label(sptr));
+    sent_keep(sptr, buf);
+  }
+  memcpy(cli_label(sptr), st->label, sizeof(st->label));
+  cli_label_responded(sptr) = st->responded;
+}
+
+int history_unix_to_iso(const char *unix_ts, char *out, size_t n)
+{
+  snprintf(out, n, "iso:%s", unix_ts);
+  return 0;
+}
+
+/** The post-walk presence filter: on the main thread, after the scan; it
+ * drops the oldest row when pf_filter_drops says so. */
+int presence_filter_messages(struct Client *requestor, const char *target,
+                             struct HistoryMessage **head, int count, int ops)
+{
+  pf_filter_calls++;
+  assert_ptr_equal(requestor, &asker);
+  if (pf_filter_drops > 0 && *head) {
+    struct HistoryMessage *gone = *head;
+
+    pf_filter_drops--;
+    *head = gone->next;
+    gone->next = NULL;
+    history_free_messages(gone);
+    count--;
+  }
+  return count;
+}
+
+/* What the federated part reaches (start_fed_search()): the storage
+ * server at ad index FED_AD_INDEX is "CD", the asking server's numeric
+ * above, there as a server. */
+#define FED_AD_INDEX 7
+static struct ChathistoryAd fed_ad;
+static int timers_added, timers_deleted;
+
+const char *inttobase64(char *buf, unsigned int v, unsigned int count)
+{
+  if (v == FED_AD_INDEX)
+    strcpy(buf, "CD");
+  else
+    snprintf(buf, count + 1, "%02u", v % 100);
+  return buf;
+}
+
+struct ConfItem *find_conf_byhost(struct SLink *lp, const char *host, int statmask)
+{
+  return NULL;    /* no U-lined server */
+}
+
+struct Timer *timer_init(struct Timer *timer) { return timer; }
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value) { timers_added++; }
+void timer_del(struct Timer *timer) { timers_deleted++; }
+
+static void fed_setup(int on)
+{
+  static struct Connection origin_con;
+
+  memset(&origin_con, 0, sizeof(origin_con));
+  if (on)
+    cli_connect(&origin) = &origin_con;   /* its confs: is_ulined_server() */
+  memset(&fed_ad, 0, sizeof(fed_ad));
+  fed_ad.has_advertisement = 1;
+  fed_ad.is_storage_server = 1;
+  server_ads[FED_AD_INDEX] = on ? &fed_ad : NULL;
+  federation_on = on;
+  timers_added = timers_deleted = 0;
+}
+
+/** One SEARCH line from the asker, in soju's one-parameter form, labelled
+ * @a label (NULL: none).  The line's buffer is overwritten when m_search()
+ * returns: a job that kept a pointer into it reads X's. */
+static void search_line(const char *attrs, const char *label)
+{
+  static char buf[512];
+  char *parv[3];
+
+  snprintf(buf, sizeof(buf), "%s", attrs);
+  parv[0] = "SEARCH";
+  parv[1] = buf;
+  parv[2] = NULL;
+  snprintf(cli_label(&asker), sizeof(cli_label(&asker)), "%s", label ? label : "");
+  cli_label_responded(&asker) = 0;
+  assert_int_equal(m_search(&asker, &asker, 2, parv), 0);
+  memset(buf, 'X', sizeof(buf) - 1);
+}
+
+/** The text of every line sent to @a to, joined by '|'. */
+static const char *sent_to(struct Client *to)
+{
+  static char all[8192];
+  int i;
+
+  all[0] = '\0';
+  for (i = 0; i < nsent; i++) {
+    if (sent[i].to != to)
+      continue;
+    if (all[0])
+      strncat(all, "|", sizeof(all) - strlen(all) - 1);
+    strncat(all, sent[i].text, sizeof(all) - strlen(all) - 1);
+  }
+  return all;
+}
+
+static int sent_count(struct Client *to)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nsent; i++)
+    if (sent[i].to == to)
+      n++;
+  return n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -484,6 +803,8 @@ static int setup(void **state)
   pool_on = 1;
   tasks = 0;
   memset(&task, 0, sizeof(task));
+  npending = 0;
+  client_setup();
   rows = few_rows;
   nrows = (int)(sizeof(few_rows) / sizeof(few_rows[0]));
   hay_rows = 0;
@@ -503,8 +824,15 @@ static int setup(void **state)
 
 static int teardown(void **state)
 {
+  int i;
+
   while (nlines > 0)
     free(lines[--nlines]);
+  while (nsent > 0)
+    free(sent[--nsent].text);
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i])
+      free_fed_request(fed_requests[i]);
   return 0;
 }
 
@@ -1121,6 +1449,303 @@ static void an_around_page_limit_past_the_bound_is_cut(void **state)
   assert_lines(1, "E CD7 0 T");
 }
 
+/* ------------------------------------------------------------------ */
+/* A client's own SEARCH in=<target>                                   */
+/* ------------------------------------------------------------------ */
+
+/** The job a client's SEARCH started: the one in the pool. */
+static struct SearchJob *the_client_job(void)
+{
+  struct SearchJob *sj = the_job();
+
+  assert_ptr_equal(sj->job.ops, &search_in_job_ops);
+  return sj;
+}
+
+/** m_search() parses, checks access and copies; it scans nothing and
+ * answers nothing.  The job holds what the walk needs, none of it the
+ * line's memory, and the client is its owner, its input held. */
+static void a_search_in_copies_the_line_into_the_job(void **state)
+{
+  struct SearchJob *sj;
+
+  search_line("in=#chan;text=NEEDLE;limit=5", NULL);
+  sj = the_client_job();
+  assert_int_equal(walks, 0);
+  assert_int_equal(nsent, 0);
+  assert_int_equal(answers_begun, 0);
+
+  assert_string_equal(sj->target, "#Chan");      /* the store key */
+  assert_string_equal(sj->in, "#chan");          /* as the client named it */
+  assert_int_equal(sj->limit, 5);
+  assert_string_equal(sj->sm.text, "NEEDLE");
+  assert_ptr_equal(sj->sm.text, sj->sel);        /* not the line's */
+  assert_non_null(sj->view);
+  assert_ptr_equal(sj->base.view, sj->view);
+  assert_ptr_equal(sj->pf, the_pf);
+  assert_true(sj->base.live_inc_set);
+  assert_int_equal(sj->base.live_inc, 1699990000);
+  assert_ptr_equal(sj->base.veto, typing_only_veto);
+  assert_true(sj->job.expire > 0);
+
+  /* The owner: the asker, by its key; its input waits. */
+  assert_true(cli_jobcookie(&asker) != 0);
+  assert_int_equal(sj->job.owner, cli_jobcookie(&asker));
+  assert_int_equal(sj->job.owner_fd, ASKER_FD);
+
+  worker_runs();
+  assert_int_equal(walks, 1);
+  assert_string_equal(seen.text, "NEEDLE");
+  callback_runs();
+  assert_all_given_back();
+}
+
+/** The worker walks; done() answers the client that asked, on the main
+ * thread: the post-walk presence filter, then the search batch.  Its
+ * hold ends there, once. */
+static void a_search_in_is_answered_to_its_client(void **state)
+{
+  const char *out;
+
+  pf_filter_drops = 1;                  /* the oldest match goes */
+  search_line("in=#chan;text=needle", NULL);
+  worker_runs();
+  assert_int_equal(pf_filter_calls, 0); /* not on the worker */
+  assert_int_equal(nsent, 0);
+  assert_true(cli_jobcookie(&asker) != 0);
+
+  callback_runs();
+  assert_int_equal(pf_filter_calls, 1);
+  assert_int_equal(answers_begun, 1);
+  assert_int_equal(answers_ended, 1);
+  assert_int_equal(cli_jobcookie(&asker), 0);    /* the hold is over */
+  assert_int_equal(resumes, 1);
+  assert_ptr_equal(resumed_client, &asker);
+  assert_int_equal(sent_count(&asker), nsent);   /* nobody else */
+  out = sent_to(&asker);
+  /* AB-1 is outside presence (the presence hook), AB-3 went in the post
+   * filter: AB-5 and AB-6 are left, in a search batch. */
+  assert_non_null(strstr(out, "BATCH +"));
+  assert_non_null(strstr(out, "soju.im/search"));
+  assert_null(strstr(out, "AB-1"));
+  assert_null(strstr(out, "second NEEDLE"));
+  assert_non_null(strstr(out, "needle three"));
+  assert_non_null(strstr(out, "needle, not ann's"));
+  assert_non_null(strstr(out, "BATCH -"));
+  assert_all_given_back();
+}
+
+/** labeled-response: the SEARCH line is not ACKed (its label is the
+ * job's); the answer goes out under it -- on the search batch -- while
+ * the connection is on a later line with a label of its own, which is
+ * left as it was. */
+static void a_labeled_search_in_answers_under_its_label(void **state)
+{
+  struct SearchJob *sj;
+  const char *out;
+
+  features_on = 1;
+  search_line("in=#chan;text=needle", "L1");
+  sj = the_client_job();
+  assert_string_equal(sj->label, "L1");
+  assert_int_equal(cli_label_responded(&asker), 1);  /* no ACK for the line */
+
+  /* A later line, labelled L2, is being parsed when the answer comes. */
+  snprintf(cli_label(&asker), sizeof(cli_label(&asker)), "L2");
+  cli_label_responded(&asker) = 0;
+  worker_runs();
+  callback_runs();
+  assert_string_equal(answer_label, "L1");
+  out = sent_to(&asker);
+  assert_true(strncmp(out, "@label=L1 ", 10) == 0);
+  assert_non_null(strstr(out, "soju.im/search"));
+  assert_null(strstr(out, "L2"));
+  assert_null(strstr(out, "ACK"));
+  /* The later line's own label is back, unanswered. */
+  assert_string_equal(cli_label(&asker), "L2");
+  assert_int_equal(cli_label_responded(&asker), 0);
+  assert_all_given_back();
+}
+
+/** A labeled SEARCH whose scan fails is answered by a FAIL under its
+ * label -- one answer per label, no ACK besides. */
+static void a_failed_scan_is_an_internal_error_under_the_label(void **state)
+{
+  features_on = 1;
+  walk_fails = 1;
+  search_line("in=#chan;text=needle", "L3");
+  worker_runs();
+  callback_runs();
+  assert_string_equal(sent_to(&asker),
+                      "@label=L3 FAIL SEARCH INTERNAL_ERROR in :Failed to search history");
+  assert_int_equal(warnings, 1);
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_all_given_back();
+}
+
+/** No pool: the job runs inside m_search() and the client is answered
+ * before it returns, as before; its hold is over, and the line, whose
+ * label the answer carried, sends no ACK of its own. */
+static void without_a_pool_a_search_in_is_answered_at_once(void **state)
+{
+  pool_on = 0;
+  features_on = 1;
+  search_line("in=#chan;text=needle", "L4");
+  assert_int_equal(tasks, 0);
+  assert_int_equal(walks, 1);
+  assert_true(strncmp(sent_to(&asker), "@label=L4 ", 10) == 0);
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_int_equal(resumes, 1);
+  assert_int_equal(cli_label_responded(&asker), 1);  /* parse_client: no ACK */
+  assert_all_given_back();
+}
+
+/** The client exits while its job is queued, and the next connection
+ * takes its descriptor.  The job never runs; it is answered once, to
+ * nobody: nothing reaches the successor, whose input is not touched. */
+static void a_queued_search_of_a_client_that_left_never_runs(void **state)
+{
+  search_line("in=#chan;text=needle", NULL);
+  chathistory_forget_client(&asker);   /* exit_one_client() */
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_int_equal(views_closed, 1);   /* cancelled: the view is back */
+
+  client_make(&successor, &successor_con, &successor_user, "bob", "AAD");
+  worker_runs();                       /* finds it cancelled */
+  callback_runs();
+  assert_int_equal(walks, 0);
+  assert_int_equal(nsent, 0);
+  assert_int_equal(answers_begun, 0);
+  assert_int_equal(resumes, 0);
+  assert_all_given_back();
+}
+
+/** The client leaves while a worker runs its scan, and the next
+ * connection on the descriptor has a store job of its own: the scan
+ * finishes and answers nobody, and the successor's hold is left alone.
+ * The same without the exit being reported: the key alone tells. */
+static void a_running_search_of_a_client_that_left_answers_nobody(void **state)
+{
+  uint64_t key;
+  int reported;
+
+  for (reported = 1; reported >= 0; reported--) {
+    setup(state);
+    search_line("in=#chan;text=needle", NULL);
+    worker_runs();
+    if (reported)
+      chathistory_forget_client(&asker);
+    client_make(&successor, &successor_con, &successor_user, "bob", "AAD");
+    cli_jobcookie(&successor) = key = 0x5eed;   /* a job of its own */
+    callback_runs();
+    assert_int_equal(nsent, 0);
+    assert_int_equal(answers_begun, 0);
+    assert_int_equal(resumes, 0);
+    assert_int_equal(cli_jobcookie(&successor), key);
+    assert_int_equal(freed_rows, 3);   /* the rows went, unsent */
+    assert_all_given_back();
+    teardown(state);
+  }
+}
+
+/** A dummy store job that fills the pool and the waiting list. */
+static int filler_dones;
+static void filler_run(struct StoreJob *job) {}
+static void filler_done(struct StoreJob *job, int ran) { filler_dones++; }
+static const struct StoreJobOps filler_ops = { filler_run, NULL, filler_done };
+
+/** The waiting list is full: the SEARCH is not run, and is answered at
+ * once -- FAIL SEARCH TEMPORARILY_UNAVAILABLE, the federated path's
+ * answer when it has no room -- under its label; the hold ends at once,
+ * and the view and presence filter are given back. */
+static void a_refused_search_in_is_temporarily_unavailable(void **state)
+{
+  static struct StoreJob fill[3 + STORE_JOBS_WAIT_MAX];
+  int i;
+
+  for (i = 0; i < 3 + STORE_JOBS_WAIT_MAX; i++) {
+    memset(&fill[i], 0, sizeof(fill[i]));
+    fill[i].ops = &filler_ops;
+    store_job_start(&fill[i]);
+  }
+  filler_dones = 0;
+  features_on = 1;
+  search_line("in=#chan;text=needle", "L5");
+  assert_string_equal(sent_to(&asker),
+                      "@label=L5 FAIL SEARCH TEMPORARILY_UNAVAILABLE * :"
+                      "Too many searches in progress, try again shortly");
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_int_equal(resumes, 1);
+  assert_int_equal(cli_label_responded(&asker), 1);
+  assert_int_equal(walks, 0);
+  assert_int_equal(views_closed, views_open);
+  assert_int_equal(pf_closes, pf_opens);
+
+  store_jobs_quiesce();                /* the fillers waiting: answered */
+  deliver_all();                       /* the ones in the pool */
+  assert_int_equal(filler_dones, 3 + STORE_JOBS_WAIT_MAX);
+  assert_all_given_back();
+}
+
+/** A SEARCH still waiting when the store closes (DIE, RESTART) is
+ * answered TEMPORARILY_UNAVAILABLE, and its hold ends. */
+static void a_waiting_search_in_is_answered_when_the_store_closes(void **state)
+{
+  static struct StoreJob fill[3];
+  int i;
+
+  for (i = 0; i < 3; i++) {
+    memset(&fill[i], 0, sizeof(fill[i]));
+    fill[i].ops = &filler_ops;
+    store_job_start(&fill[i]);
+  }
+  search_line("in=#chan;text=needle", NULL);
+  assert_int_equal(nsent, 0);
+  store_jobs_quiesce();
+  assert_string_equal(sent_to(&asker),
+                      "FAIL SEARCH TEMPORARILY_UNAVAILABLE * :"
+                      "Too many searches in progress, try again shortly");
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  deliver_all();
+  assert_all_given_back();
+}
+
+/** A channel with rows on another storage server: the federated part is
+ * started from done(), with the request number and the free slot there
+ * are then -- none is taken while the scan runs -- and owns the local
+ * rows; it carries the SEARCH line's label. */
+static void the_federated_part_starts_after_the_scan(void **state)
+{
+  unsigned long before;
+  struct FedRequest *req = NULL;
+  int i;
+
+  fed_setup(1);
+  features_on = 1;
+  search_line("in=#chan;text=needle", "L6");
+  before = fed_reqid_counter;
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    assert_null(fed_requests[i]);
+  worker_runs();
+  assert_int_equal(fed_reqid_counter, before);
+  callback_runs();
+  assert_int_equal(fed_reqid_counter, before + 1);
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i])
+      req = fed_requests[i];
+  assert_non_null(req);
+  assert_string_equal(req->label, "L6");
+  assert_string_equal(req->client_yxx, "ABAAC");
+  assert_string_equal(req->target, "#Chan");
+  assert_int_equal(req->local_count, 3);        /* AB-3, AB-5, AB-6 */
+  assert_int_equal(timers_added, 1);
+  assert_int_equal(nlines, 1);                  /* CH Q ... S to CD */
+  assert_non_null(strstr(lines[0], "Q #Chan S "));
+  assert_int_equal(nsent, 0);                   /* the answer comes later */
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_all_given_back();
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1152,6 +1777,16 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_negative_page_limit_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_after_page_of_limit_0_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_around_page_limit_past_the_bound_is_cut, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_search_in_copies_the_line_into_the_job, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_search_in_is_answered_to_its_client, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_labeled_search_in_answers_under_its_label, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_failed_scan_is_an_internal_error_under_the_label, setup, teardown),
+    cmocka_unit_test_setup_teardown(without_a_pool_a_search_in_is_answered_at_once, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_queued_search_of_a_client_that_left_never_runs, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_running_search_of_a_client_that_left_answers_nobody, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_refused_search_in_is_temporarily_unavailable, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_waiting_search_in_is_answered_when_the_store_closes, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_federated_part_starts_after_the_scan, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -1180,9 +1815,6 @@ int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never(
 int chathistory_ephemeral_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_ephemeral_targets"); }
 size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { never("client_find_by_session_id"); }
 void del_isupport(const char *p0) { never("del_isupport"); }
-struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { never("find_conf_byhost"); }
-struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
-struct Channel *hSeekChannel(const char *p0) { never("hSeekChannel"); }
 struct Client *hSeekClient(const char *p0, int p1) { never("hSeekClient"); }
 int history_between_descending(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4) { never("history_between_descending"); }
 int history_deserialize_record(const void *p0, size_t p1, struct HistoryMessage *p2) { never("history_deserialize_record"); }
@@ -1215,11 +1847,8 @@ uint64_t history_redact_watermark_get(void) { never("history_redact_watermark_ge
 int history_redact_watermark_set(uint64_t p0) { never("history_redact_watermark_set"); }
 int history_store_message(const char *p0, const char *p1, const char *p2, const char *p3, const char *p4, const char *p5, enum HistoryMessageType p6, const char *p7, const char *p8, const char *p9) { never("history_store_message"); }
 int history_target_latest(const char *p0, char *p1, size_t p2) { never("history_target_latest"); }
-int history_unix_to_iso(const char *p0, char *p1, size_t p2) { never("history_unix_to_iso"); }
 int htc_owner_key(char *p0, size_t p1, const char *p2, const struct irc_in_addr *p3, const char *p4) { never("htc_owner_key"); }
-const char *inttobase64(char *p0, unsigned int p1, unsigned int p2) { never("inttobase64"); }
 const char *presence_anchor_for(const struct Client *p0, int *p1) { never("presence_anchor_for"); }
-int presence_filter_messages(struct Client *p0, const char *p1, struct HistoryMessage **p2, int p3, int p4) { never("presence_filter_messages"); }
 int presence_was_present(const char *p0, int p1, const char *p2, int64_t p3) { never("presence_was_present"); }
 int rdx_reply_parse(int p0, char **p1, struct rdx_reply *p2) { never("rdx_reply_parse"); }
 enum rdx_retry rdx_retry_decide(enum rdx_wm p0, int p1) { never("rdx_retry_decide"); }
@@ -1235,8 +1864,25 @@ int replay_pm_pair_for_nick(struct Client *p0, const char *p1, char *p2, size_t 
 void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage *p2, int p3, int p4, const char *p5, int p6, const char *p7, unsigned int p8) { never("replay_start_batch"); }
 void send_isupport_update(void) { never("send_isupport_update"); }
 void sendcmdto_serv_butone_v3(struct Client *p0, const char *p1, const char *p2, struct Client *p3, const char *p4, ...) { never("sendcmdto_serv_butone_v3"); }
-void sendrawto_one(struct Client *p0, const char *p1, ...) { never("sendrawto_one"); }
-time_t stale_limit(void) { never("stale_limit"); }
-void timer_add(struct Timer *p0, EventCallBack p1, void *p2, enum TimerType p3, time_t p4) { never("timer_add"); }
-void timer_del(struct Timer *p0) { never("timer_del"); }
-struct Timer *timer_init(struct Timer *p0) { never("timer_init"); }
+/* The stale-data limit, read by the absence table (STALE_AFTER's default). */
+time_t stale_limit(void) { return 1209600; }
+
+/* What a client's SEARCH reaches beyond its own path: the other replies of
+ * m_search(), and the federated requests' other completions (REDACT), named
+ * by chathistory_forget_client(). */
+char *generate_msgid(char *p0, size_t p1) { never("generate_msgid"); }
+uint64_t history_event_time_ms(struct Client *p0) { never("history_event_time_ms"); }
+char *history_forward_encode(char *p0, size_t p1, const char *p2, const char *p3) { never("history_forward_encode"); }
+int history_iso_to_unix(const char *p0, char *p1, size_t p2) { never("history_iso_to_unix"); }
+int history_message_is_redacted(const char *p0, const char *p1) { never("history_message_is_redacted"); }
+const char *history_owner_of(char *p0, size_t p1, struct Client *p2) { never("history_owner_of"); }
+int pm_row_is_own(struct Client *p0, const struct HistoryMessage *p1) { never("pm_row_is_own"); }
+void redact_announce_local(struct Client *p0, struct Channel *p1, const char *p2, const char *p3, uint64_t p4, const char *p5) { never("redact_announce_local"); }
+enum redact_auth redact_authorize(const struct redact_auth_in *p0, long *p1) { never("redact_authorize"); }
+void redact_echo_requester(struct Client *p0, const char *p1, const char *p2, const char *p3) { never("redact_echo_requester"); }
+void sendcmdto_set_client_event(const char *p0, uint64_t p1) { never("sendcmdto_set_client_event"); }
+void sendcmdto_set_client_msgid(const char *p0) { never("sendcmdto_set_client_msgid"); }
+void sendcmdto_set_s2s_tags(uint64_t p0, const char *p1) { never("sendcmdto_set_s2s_tags"); }
+void sendcmdto_want_s2s_tags(int p0) { never("sendcmdto_want_s2s_tags"); }
+void send_labeled_ack(struct Client *p0) { never("send_labeled_ack"); }
+int send_reply(struct Client *p0, int p1, ...) { never("send_reply"); }

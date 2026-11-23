@@ -999,17 +999,24 @@ after ircd.conf; a change (REHASH, SET) is logged and takes effect at the
 next restart.  0 or less means the default; more than 64 means 64.
 
 Two things run there.  Password checks (OPER, SETHOST, WEBIRC) are
-hashed on a worker.  And a storage server's answer to another server's
-SEARCH is scanned there: each scan reads up to 50,000 history rows and
-32 MiB of message text, and one SEARCH without `in=` asks for up to
-eight of them.  The scans take
+hashed on a worker.  And SEARCH scans of the history store run there:
+a storage server's answer to another server's SEARCH, and a local
+client's own SEARCH with `in=` (a SEARCH without `in=` still scans this
+server's store on the main loop).  Each scan reads up to 50,000 history
+rows and 32 MiB of message text, and one SEARCH without `in=` asks each
+storage server for up to eight of them.  The scans take
 one worker fewer than the pool has (a pool of one: that one), at most
 eight.  That is a bound on a password check's wait, not a worker kept
 free: a check waits behind the checks already there and behind at most
 that many scans, never behind the scans over that number, which wait
-their turn, in order.  With 64 scans waiting, a new one is not run and
-the asking server gets a partial answer at once, as it does for a scan
-that waited past CHATHISTORY_TIMEOUT.  An allocation that fails on a worker ends the
+their turn, in order.  With 64 scans waiting, a new one is not run: the
+asking server gets a partial answer at once, as it does for a scan that
+waited past CHATHISTORY_TIMEOUT, and a local client gets FAIL SEARCH
+TEMPORARILY_UNAVAILABLE, as it does then too.  A client whose SEARCH is
+being scanned has its later commands wait until it is answered, so its
+replies stay in order (as for an OPER whose password is being checked);
+one that leaves meanwhile is sent nothing, and its scan is dropped if no
+worker has started it.  An allocation that fails on a worker ends the
 server with one line to syslog (and to stderr when the server kept it:
 -t or -x); it does not restart itself from there.  A failed assertion on
 a worker is reported the same way.  With no pool (it could not be

@@ -7887,8 +7887,9 @@ static void search_sel_unescape(char *v)
  * only return fewer than @a limit).  @a *truncated is set when either
  * budget cut the window short.
  *
- * The responder runs this on a thread pool worker (struct SearchJob), so
- * the walk and everything under it -- search_row_hook, the presence hook,
+ * A storage server's scan and a client's own SEARCH in=<target> run this
+ * on a thread pool worker (struct SearchJob), so the walk and everything
+ * under it -- search_row_hook, the presence hook,
  * typing_only_veto -- read their arguments and the store and nothing
  * else: no client, channel or feature, no log line (the worker's are
  * dropped), no static buffer.  @a base then carries the view and the
@@ -8011,16 +8012,22 @@ static int search_one_target(struct Client *sptr, const char *lookup_target,
  * The asking server may have left by then: chathistory_fed_cleanup_link()
  * tells the jobs (store_jobs_link_gone), and one without a link sends
  * nothing.  A DIE or RESTART closes the store first, which waits for the
- * scans under way and cancels the rest (history_shutdown). */
+ * scans under way and cancels the rest (history_shutdown).
+ *
+ * The same job, the same walk (search_job_run), is a client's own SEARCH
+ * in=<target> on its own server (search_in_start()): there the job's owner
+ * is the client instead of a link, and search_in_job_done() answers it. */
 struct SearchJob {
-  struct StoreJob job;            /**< first; job.link is the asking server */
+  struct StoreJob job;            /**< first; job.link is the asking server,
+                                   *   or job.owner the asking client */
   char origin_yxx[NUMNICKLEN + 1];/**< its numeric, checked again at the end */
-  char *reqid;                    /**< owned */
-  char *target;                   /**< owned */
+  char *reqid;                    /**< owned; NULL for a client's own */
+  char *target;                   /**< owned: the store key */
   char before[HISTORY_TIMESTAMP_LEN];
   int limit;                      /**< at most MAX_FED_MESSAGES */
   int clamped;                    /**< the asking server wanted more */
-  char sel[BUFSIZE];              /**< the selectors; sm.text points into it */
+  char sel[BUFSIZE];              /**< the selectors (a client's own: the
+                                   *   text); sm.text points into it */
   struct SearchMatch sm;
   struct PresenceQueryFilter *pf; /**< the requester's presence, or NULL */
   struct HistoryRowFilter base;   /**< its hook, the type mask and veto, the
@@ -8031,10 +8038,14 @@ struct SearchJob {
   int truncated;
   int budget_left;
   struct HistoryMessage *rows;
+  /* A client's own SEARCH in=<target> (search_in_start()). */
+  char in[CHANNELLEN + 1];        /**< the target as the client named it */
+  char after[HISTORY_TIMESTAMP_LEN]; /**< `after` (unix), "" for none */
+  char label[64];                 /**< the SEARCH line's label, "" for none */
 };
 
 /** The scan: a thread pool worker, or the main thread when the job could
- * not leave it. */
+ * not leave it.  The same for a storage server's scan and a client's own. */
 static void search_job_run(struct StoreJob *job)
 {
   struct SearchJob *sj = (struct SearchJob *)job;
@@ -8422,6 +8433,177 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
                   req->client_yxx, requester_type_mask(sptr), sel);
   }
   return req;
+}
+
+/* ---------------------------------------------------------------- */
+/* A client's own SEARCH in=<target>, off the main loop               */
+/* ---------------------------------------------------------------- */
+
+/** What a SEARCH that cannot be taken now is answered: the federated
+ * path's answer when it has no room for a request (m_search). */
+#define SEARCH_BUSY_TEXT "Too many searches in progress, try again shortly"
+
+/** The answer to a client's SEARCH in=<target> whose scan is done (@a ran)
+ * or was not run: what m_search sent when it scanned on the main loop,
+ * from the same rows.  Main thread, under the SEARCH line's label
+ * (search_in_job_done()). */
+static void search_in_answer(struct Client *sptr, struct SearchJob *sj,
+                             int ran)
+{
+  const char *pm_other = NULL;
+  int count;
+
+  if (!ran) {
+    /* Not run: too many scans waiting, it waited past
+     * CHATHISTORY_TIMEOUT, or the store is closing. */
+    send_fail(sptr, "SEARCH", "TEMPORARILY_UNAVAILABLE", "*", SEARCH_BUSY_TEXT);
+    return;
+  }
+  if (sj->count < 0) {
+    send_fail(sptr, "SEARCH", "INTERNAL_ERROR", "in", "Failed to search history");
+    return;
+  }
+  /* The presence post-filter, as after a page (search_one_target()). */
+  count = presence_filter_messages(sptr, sj->target, &sj->rows, sj->count, 0);
+  if (IsChannelName(sj->in)) {
+    struct FedRequest *req;
+
+    /* The federated part is sized and started now, from the request
+     * numbers and free slots there are now: m_search measured the line
+     * against the counter as it was, and it may have gained a digit
+     * while the scan ran. */
+    if (!search_fed_line_fits(sptr, sj->target, sj->before, sj->after,
+                              sj->limit, &sj->sm, fed_reqid_counter + 1)) {
+      send_fail(sptr, "SEARCH", "INVALID_PARAMS", "text",
+                "Selectors too long for this channel");
+      return;
+    }
+    req = start_fed_search(sptr, sj->target, sj->in, sj->before, sj->after,
+                           sj->limit, &sj->sm, sj->rows, count);
+    if (req) {
+      sj->rows = NULL;   /* the request's now; complete_search_fed sends */
+      return;
+    }
+  } else {
+    /* Own rows go to the nick as its holder spells it now, as a
+     * CHATHISTORY page's do (replay_name_after_request()). */
+    struct Client *live = FindUser(sj->in);
+
+    pm_other = live ? cli_name(live) : sj->in;
+  }
+  search_send(sptr, sj->rows, pm_other, cli_label(sptr));
+}
+
+/** Answer a client's SEARCH in=<target> and free its job (main thread,
+ * exactly once).  The client is found again (store_job_owner()), which
+ * ends the hold on its input; one that has gone is sent nothing. */
+static void search_in_job_done(struct StoreJob *job, int ran)
+{
+  struct SearchJob *sj = (struct SearchJob *)job;
+  struct Client *sptr = store_job_owner(job);
+  struct LabeledAnswer st;
+
+  if (ran)
+    search_log_unread(sj->target, &sj->sm);
+  /* The worker's log lines are dropped (log_thread_mute): this is the one
+   * line a failed read leaves. */
+  if (ran && sj->count < 0)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "SEARCH %s: the scan could not read the store", sj->target);
+  Debug((DEBUG_DEBUG, "SEARCH in=%s: %d row(s), truncated %d, budget left %d%s%s",
+         sj->target, sj->count, sj->truncated, sj->budget_left,
+         ran ? "" : ", never ran", sptr ? "" : ", no one to answer"));
+
+  if (sptr) {
+    labeled_answer_begin(sptr, sj->label, 0, &st);
+    search_in_answer(sptr, sj, ran);
+    labeled_answer_end(sptr, &st);
+  }
+
+  history_free_messages(sj->rows);
+  presence_query_filter_close(sj->pf);
+  MyFree(sj->target);
+  MyFree(sj);
+}
+
+static const struct StoreJobOps search_in_job_ops = {
+  search_job_run, search_job_abandon, search_in_job_done
+};
+
+/** Start the scan of a client's SEARCH in=<target> (m_search has parsed,
+ * validated and access-checked it; @a lookup_target is the store key) as
+ * a store job the client owns.  Its later lines wait for the answer
+ * (store_job_hold()), which carries the SEARCH line's label.
+ *
+ * The main thread copies into the job everything the scan needs, as of
+ * now, exactly as for a storage server's scan (struct SearchJob): the
+ * selectors, the client's presence record (a copy,
+ * presence_query_filter_open()) and type mask, the typing veto, the
+ * channel's incarnation and a view of the store.  The worker walks
+ * (search_job_run(), the same function); search_in_job_done() does the
+ * rest on the main thread: the presence post-filter, the federated part,
+ * the reply.  A match is hidden when it is redacted in the view or in the
+ * store as it is when the walk reaches it (search_hides()).
+ *
+ * With no pool, or when the pool refuses the job, it runs here and is
+ * answered before this returns (store_job_start()): the SEARCH as it was. */
+static void search_in_start(struct Client *sptr, const char *in,
+                            const char *lookup_target,
+                            const char *before_unix, const char *after_unix,
+                            int limit, const struct SearchMatch *sm)
+{
+  struct SearchJob *sj;
+  struct HistoryRowFilter *phook;
+
+  sj = (struct SearchJob *)MyCalloc(1, sizeof(*sj));
+  sj->job.ops = &search_in_job_ops;
+  if (store_job_hold(&sj->job, sptr) < 0) {
+    /* Not while the hold works: a held client's next SEARCH is not parsed
+     * before the answer to this one. */
+    MyFree(sj);
+    send_fail(sptr, "SEARCH", "TEMPORARILY_UNAVAILABLE", "*", SEARCH_BUSY_TEXT);
+    return;
+  }
+  labeled_answer_take(sptr, sj->label, sizeof(sj->label));
+  ircd_strncpy(sj->in, in, sizeof(sj->in));
+  DupString(sj->target, lookup_target);
+  ircd_strncpy(sj->before, before_unix, sizeof(sj->before));
+  ircd_strncpy(sj->after, after_unix, sizeof(sj->after));
+  sj->limit = limit;
+  sj->sm = *sm;                  /* the needle is folded already, by value */
+  if (sm->text) {
+    /* The text lives in the SEARCH line; the job keeps its own. */
+    ircd_strncpy(sj->sel, sm->text, sizeof(sj->sel));
+    sj->sm.text = sj->sel;
+  }
+
+  /* Fail closed, as the walk on the main loop did: nothing visible here,
+   * answered as an empty scan (the federated part still asked). */
+  if (open_query_presence(sptr, lookup_target, 0, &sj->pf) < 0) {
+    search_in_job_done(&sj->job, 1);
+    return;
+  }
+  phook = presence_query_filter_hook(sj->pf);
+  if (phook)
+    sj->base = *phook;          /* the hook and its context, the filter */
+  sj->base.type_mask = requester_type_mask(sptr);
+  sj->base.veto = typing_only_veto;
+  sj->base.veto_ctx = NULL;
+  sj->base.live_inc_set = 1;
+  sj->base.live_inc = history_live_incarnation(lookup_target);
+  sj->view = history_view_open();
+  sj->base.view = sj->view;
+  if (!sj->view) {
+    /* No snapshot: the walk would have failed on it the same way. */
+    sj->count = -1;
+    search_in_job_done(&sj->job, 1);
+    return;
+  }
+  /* A scan still waiting for a worker after CHATHISTORY_TIMEOUT is not
+   * run: the client is answered TEMPORARILY_UNAVAILABLE and goes on. */
+  if (feature_int(FEAT_CHATHISTORY_TIMEOUT) > 0)
+    sj->job.expire = time(NULL) + feature_int(FEAT_CHATHISTORY_TIMEOUT);
+  store_job_start(&sj->job);    /* may have answered and freed it already */
 }
 
 /** A responder's rows and their attached context, before it sends them
@@ -9986,16 +10168,19 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
  * channels the requester is in are searched (private conversations need `in=<nick>`:
  * their keyspace is not enumerable per requester).
  *
- * Where the scans run.  The requester's own server scans its store here,
- * on the main loop, before it asks the other storage servers: at most one
- * budget per SEARCH.  It stays there because the channels of a SEARCH
- * without `in` share that budget -- each walk starts with what the one
- * before left -- and each channel's federated part is started, and may
- * complete, between two of them; taking the walks off the loop means
- * turning m_search into a state machine around the aggregate.  The other
- * storage servers each scan a full budget per channel asked, up to
- * SEARCH_FED_PARTS_MAX in a row for one SEARCH without `in`: those scans
- * run on the thread pool (struct SearchJob).
+ * Where the scans run.  Every scan of a SEARCH in=<target> runs on the
+ * thread pool (struct SearchJob): the requester's own server's, as a job
+ * the client owns (search_in_start(): its later lines wait for the
+ * answer, which goes out under the SEARCH line's label), and each other
+ * storage server's, a full budget per channel asked.  A SEARCH without
+ * `in` still scans this server's store here, on the main loop, before it
+ * asks the other storage servers -- at most one budget per SEARCH: its
+ * channels share that budget, each walk starting with what the one before
+ * left, and each channel's federated part is started, and may complete,
+ * between two of them; taking those walks off the loop means turning it
+ * into a job of several walks around the aggregate, which is the next
+ * step.  The storage servers' scans for it (up to SEARCH_FED_PARTS_MAX in
+ * a row) run on their pools.
  * ==================================================================== */
 
 /** Handle SEARCH (soju.im/search).  parv[1] is soju's `;`-joined attribute
@@ -10008,7 +10193,6 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   char lookup_target[CHANNELLEN + 1];
   char before_unix[HISTORY_TIMESTAMP_LEN];
   char after_unix[HISTORY_TIMESTAMP_LEN];
-  const char *pm_other = NULL;
   int limit = 0, max_limit;
   int budget = SEARCH_SCAN_MAX;
   char *cur, *next;
@@ -10159,48 +10343,28 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   search_before_bound(before_unix, before_unix, sizeof(before_unix));
 
   if (in[0]) {
-    struct HistoryMessage *rows = NULL;
-    int count;
-
     if (check_history_access(sptr, in, lookup_target, sizeof(lookup_target)) != 0) {
       send_fail(sptr, "SEARCH", "INVALID_PARAMS", "in", "No access to target");
       return 0;
     }
-    if (!IsChannelName(in)) {
-      /* Own rows go to the nick as its holder spells it now, as a
-       * CHATHISTORY page's do (replay_name_after_request()). */
-      struct Client *live = FindUser(in);
-
-      pm_other = live ? cli_name(live) : in;
-    } else if (!search_fed_line_fits(sptr, lookup_target, before_unix,
-                                   after_unix, limit, &sm,
-                                   fed_reqid_counter + 1)) {
+    if (IsChannelName(in)
+        && !search_fed_line_fits(sptr, lookup_target, before_unix,
+                                 after_unix, limit, &sm,
+                                 fed_reqid_counter + 1)) {
       send_fail(sptr, "SEARCH", "INVALID_PARAMS", "text",
                 "Selectors too long for this channel");
       return 0;
     }
 
-    count = search_one_target(sptr, lookup_target, before_unix, limit, &sm,
-                              &budget, &rows);
-    if (count < 0) {
-      send_fail(sptr, "SEARCH", "INTERNAL_ERROR", "in", "Failed to search history");
-      return 0;
-    }
-    /* Federation (2026-09-20, docs/features/search.md): a channel's rows
-     * can live on other storage servers (a store that was split holds
-     * rows the others lack), and a page of the same window would fan
-     * out to them -- so does a search, or users could not trust it.
-     * Private conversations stay local; the no-`in` form below
-     * federates per channel (N013). */
-    if (IsChannelName(in)) {
-      struct FedRequest *req = start_fed_search(sptr, lookup_target, in,
-                                                before_unix, after_unix,
-                                                limit, &sm, rows, count);
-      if (req)
-        return 0;   /* rows are the request's now; complete_search_fed sends */
-    }
-    search_send(sptr, rows, pm_other, cli_label(sptr));
-    history_free_messages(rows);
+    /* The scan runs on the thread pool, and the answer comes from there
+     * (search_in_start()): the rows, the federated part -- a channel's
+     * rows can live on other storage servers (a store that was split
+     * holds rows the others lack), and a page of the same window would
+     * fan out to them, so does a search, or users could not trust it
+     * (2026-09-20, docs/features/search.md) -- and the reply.  Private
+     * conversations stay local. */
+    search_in_start(sptr, in, lookup_target, before_unix, after_unix, limit,
+                    &sm);
     return 0;
   }
 
