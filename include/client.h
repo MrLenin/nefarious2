@@ -757,6 +757,7 @@ struct Client {
   /* IRCv3 draft/account-registration */
   unsigned int cli_opercookie;      /**< Nonzero while an async OPER check is out; its refind key (m_oper.c) */
   unsigned int cli_checkcookie;     /**< Nonzero while an async WEBIRC (unregistered) or SETHOST (registered) password check is out; its refind key */
+  uint64_t cli_jobcookie;           /**< Nonzero exactly while a store job this client owns is out: the job's refind key, and the hold on its input (store_job.h) */
   unsigned int cli_regcookie;       /**< Nonzero exactly while a REGISTER async chain is outstanding on this connection; doubles as that chain's client-refind key and as the one-in-flight guard. Deliberately NOT cli_saslcookie, which SASL zeroes on its own failure paths. See m_register.c */
 
   /* IRCv3 Metadata */
@@ -1019,6 +1020,11 @@ struct Client {
  * this client: the check's refind key (m_oper.c).  alloc_client() zeroes
  * it, so a connection that only reused the fd never matches. */
 #define cli_opercookie(cli)      ((cli)->cli_opercookie)
+/** Nonzero exactly while a store job this client owns is out (a SEARCH
+ * in=<target> scan): the job's refind key, never given twice
+ * (store_job_hold()), and the hold on the client's input until the answer
+ * (s_bsd.c input_awaits_answer()).  Zero in a new client. */
+#define cli_jobcookie(cli)       ((cli)->cli_jobcookie)
 /** Nonzero exactly while an asynchronous WEBIRC password check (before
  * registration) or SETHOST password check (after) is out for this
  * client: the check's refind key (m_webirc.c, m_sethost.c).  Zero in a

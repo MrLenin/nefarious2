@@ -14,6 +14,11 @@
  *    in order, and past STORE_JOBS_WAIT_MAX a job is not run;
  *  - the link gone while a job waits, is queued in the pool, or runs: the
  *    job loses its link, and one no worker has started never runs;
+ *  - the same for a job's owner, a local client (store_jobs_owner_gone,
+ *    store_job_client_gone), and the client side of it
+ *    (store_job_client.c): done() finds the client that asked by its
+ *    descriptor and key, or nobody -- never another client given the same
+ *    descriptor -- and the hold on its input ends on every path;
  *  - the store closing (store_jobs_quiesce): waits for the job a worker is
  *    running, cancels the rest, and nothing runs afterwards;
  *  - the pool shutting down with a job still queued: abandoned and
@@ -40,7 +45,9 @@
 #include <unistd.h>
 #include <cmocka.h>
 
+#include "client.h"
 #include "ircd_log.h"
+#include "s_bsd.h"
 #include "store_job.h"
 #include "thread_pool.h"
 
@@ -78,6 +85,22 @@ void *DoMallocZero(size_t len, const char *type, const char *file, int line)
   return calloc(1, len);
 }
 
+static pthread_t main_thread;
+
+/* What store_job_client.c reaches: the local clients by descriptor, and
+ * the resume of a client's input (s_bsd.c). */
+struct Client *LocalClientArray[MAXCONNECTIONS];
+
+static struct Client *resumed[8];
+static int nresumed;
+
+void client_input_resume(struct Client *cptr)
+{
+  assert_true(pthread_equal(pthread_self(), main_thread));
+  assert_true(nresumed < 8);
+  resumed[nresumed++] = cptr;
+}
+
 /* ------------------------------------------------------------------ */
 /* A job that records who called what                                  */
 /* ------------------------------------------------------------------ */
@@ -101,14 +124,15 @@ struct TJob {
   int done_order;
   int done_ran;             /**< done()'s @a ran */
   const void *done_link;    /**< the link as done() saw it */
+  uint64_t done_owner;      /**< the owner key as done() saw it */
+  struct Client *answered;  /**< c_done(): what store_job_owner() gave */
+  int owner_left;           /**< the stress case: its owner left before done() */
   int run_on_main, run_muted;
   int done_on_main;
   int handle;               /**< the "store handle": 1 while held */
   int spin;                 /**< run() yields this often: a read's length */
   int link_left;            /**< the stress case: its link left before done() */
 };
-
-static pthread_t main_thread;
 
 static void t_run(struct StoreJob *j)
 {
@@ -157,11 +181,25 @@ static void t_done(struct StoreJob *j, int ran)
   t->done_order = ++done_seq;
   t->done_ran = ran;
   t->done_link = j->link;
+  t->done_owner = j->owner;
   t->done_on_main = pthread_equal(pthread_self(), main_thread);
   pthread_mutex_unlock(&rec_mutex);
 }
 
 static const struct StoreJobOps t_ops = { t_run, t_abandon, t_done };
+
+/** done() of a job a client owns: finds its owner, as a real one does. */
+static void c_done(struct StoreJob *j, int ran)
+{
+  struct TJob *t = (struct TJob *)j;
+
+  t_done(j, ran);
+  t->answered = store_job_owner(j);
+  /* Once: a second look finds nobody. */
+  assert_null(store_job_owner(j));
+}
+
+static const struct StoreJobOps c_ops = { t_run, t_abandon, c_done };
 
 static void tjob_init(struct TJob *t, const void *link)
 {
@@ -174,14 +212,19 @@ static void tjob_init(struct TJob *t, const void *link)
 /** One of run() and abandon(), done() once, the handle given back once. */
 static void assert_finished(struct TJob *t, int ran)
 {
+  struct TJob seen;
+
+  /* Read under the lock, checked after it: a failed check must not leave
+   * the lock held (the teardown would wait on it for ever). */
   pthread_mutex_lock(&rec_mutex);
-  assert_int_equal(t->dones, 1);
-  assert_int_equal(t->runs, ran ? 1 : 0);
-  assert_int_equal(t->abandons, ran ? 0 : 1);
-  assert_int_equal(t->done_ran, ran ? 1 : 0);
-  assert_int_equal(t->handle, 0);
-  assert_true(t->done_on_main);
+  seen = *t;
   pthread_mutex_unlock(&rec_mutex);
+  assert_int_equal(seen.dones, 1);
+  assert_int_equal(seen.runs, ran ? 1 : 0);
+  assert_int_equal(seen.abandons, ran ? 0 : 1);
+  assert_int_equal(seen.done_ran, ran ? 1 : 0);
+  assert_int_equal(seen.handle, 0);
+  assert_true(seen.done_on_main);
 }
 
 static void set_gate(int open)
@@ -273,6 +316,9 @@ static int case_setup(void **state)
   inside = running_now = running_max = run_seq = done_seq = 0;
   store_closed = ran_after_close = 0;
   blockers_done = 0;
+  memset(LocalClientArray, 0, sizeof(LocalClientArray));
+  memset(resumed, 0, sizeof(resumed));
+  nresumed = 0;
   return 0;
 }
 
@@ -676,6 +722,337 @@ static void a_pool_shutdown_frees_a_queued_job_once(void **state)
   assert_int_equal(blockers_done, 2);
 }
 
+/* ---- a job a local client owns ---- */
+
+/** The owner key of a job no client stands behind (the generic cases set
+ * it themselves, as store_job_hold() would). */
+static void tjob_own(struct TJob *t, uint64_t owner)
+{
+  tjob_init(t, NULL);
+  t->job.owner = owner;
+}
+
+/** The client a job's owner has gone: what store_jobs_link_gone() does for
+ * a server.  A job waiting here is dropped at once; one queued in the pool
+ * is cancelled there and never runs; one a worker is running finishes and
+ * is answered with no owner.  Another owner's job, and a job with no owner
+ * at all, are untouched -- the key 0 names nobody. */
+static void a_job_whose_owner_left_is_not_answered(void **state)
+{
+  struct TJob running, queued, waiting, other, ownerless;
+  unsigned int in_pool, nwait;
+  int link;
+
+  (void)state;
+  assert_int_equal(thread_pool_init(3), 0);
+  assert_int_equal(store_jobs_cap(), 2);
+  set_gate(0);
+
+  tjob_own(&running, 41);
+  store_job_start(&running.job);
+  wait_inside(1);
+  hold_workers(2);
+  tjob_own(&queued, 41);
+  store_job_start(&queued.job);        /* in the pool, behind the blockers */
+  tjob_own(&waiting, 41);
+  store_job_start(&waiting.job);       /* over the cap */
+  tjob_own(&other, 42);
+  store_job_start(&other.job);
+  tjob_init(&ownerless, &link);
+  store_job_start(&ownerless.job);
+  store_jobs_count(&in_pool, &nwait);
+  assert_int_equal(in_pool, 2);
+  assert_int_equal(nwait, 3);
+
+  store_jobs_owner_gone(0);            /* nobody: nothing changes */
+  store_jobs_owner_gone(41);
+
+  assert_finished(&waiting, 0);        /* dropped here and now */
+  assert_int_equal(waiting.done_owner, 0);
+  assert_int_equal(queued.abandons, 1);
+  assert_int_equal(dones_of(&queued), 0);
+  assert_int_equal(dones_of(&running), 0);
+  assert_int_equal(dones_of(&other), 0);
+  assert_int_equal(dones_of(&ownerless), 0);
+
+  set_gate(1);
+  poll_until_done(&running);
+  poll_until_done(&queued);
+  poll_until_done(&other);
+  poll_until_done(&ownerless);
+
+  assert_finished(&running, 1);        /* the read was under way */
+  assert_int_equal(running.done_owner, 0);
+  assert_finished(&queued, 0);
+  assert_int_equal(queued.done_owner, 0);
+  assert_finished(&other, 1);
+  assert_int_equal(other.done_owner, 42);
+  assert_finished(&ownerless, 1);
+  assert_ptr_equal(ownerless.done_link, &link);
+
+  store_jobs_owner_gone(41);           /* a second time: nothing */
+}
+
+/** A local client on descriptor @a fd. */
+static void client_init(struct Client *cptr, struct Connection *con, int fd)
+{
+  memset(cptr, 0, sizeof(*cptr));
+  memset(con, 0, sizeof(*con));
+  cli_connect(cptr) = con;
+  con_client(con) = cptr;
+  cli_fd(cptr) = fd;
+  LocalClientArray[fd] = cptr;
+}
+
+static void cjob_init(struct TJob *t)
+{
+  tjob_init(t, NULL);
+  t->job.ops = &c_ops;
+}
+
+/** The answer goes to the client that asked, once; its hold ends then,
+ * and its input is resumed (later, by the event loop) exactly once.  A
+ * client has one job at a time. */
+static void the_answer_goes_to_the_owner(void **state)
+{
+  struct Client c;
+  struct Connection con;
+  struct TJob t, second;
+
+  (void)state;
+  client_init(&c, &con, 7);
+  assert_int_equal(thread_pool_init(2), 0);
+  cjob_init(&t);
+  assert_int_equal(store_job_hold(&t.job, &c), 0);
+  assert_true(cli_jobcookie(&c) != 0);
+  assert_int_equal(t.job.owner, cli_jobcookie(&c));
+  cjob_init(&second);
+  assert_int_equal(store_job_hold(&second.job, &c), -1);
+  assert_int_equal(second.job.owner, 0);
+
+  store_job_start(&t.job);
+  poll_until_done(&t);
+  assert_finished(&t, 1);
+  assert_ptr_equal(t.answered, &c);
+  assert_int_equal(cli_jobcookie(&c), 0);   /* the hold is over */
+  assert_int_equal(nresumed, 1);
+  assert_ptr_equal(resumed[0], &c);
+
+  /* Over: the next job may be held. */
+  assert_int_equal(store_job_hold(&second.job, &c), 0);
+  assert_true(second.job.owner != t.done_owner);   /* never the same key */
+  store_job_start(&second.job);
+  poll_until_done(&second);
+  assert_ptr_equal(second.answered, &c);
+  assert_int_equal(nresumed, 2);
+}
+
+/** Without a pool the job runs inside store_job_start(), and its owner is
+ * answered there: the read as it was. */
+static void without_a_pool_the_owner_is_answered_at_once(void **state)
+{
+  struct Client c;
+  struct Connection con;
+  struct TJob t;
+
+  (void)state;
+  client_init(&c, &con, 3);
+  cjob_init(&t);
+  assert_int_equal(store_job_hold(&t.job, &c), 0);
+  store_job_start(&t.job);
+  assert_finished(&t, 1);
+  assert_true(t.run_on_main);
+  assert_ptr_equal(t.answered, &c);
+  assert_int_equal(cli_jobcookie(&c), 0);
+  assert_int_equal(nresumed, 1);
+}
+
+/** The client exits while a worker runs its job, and the next connection
+ * gets the same descriptor -- with a job of its own, or none.  The first
+ * job answers nobody: not the client that left, not its successor, whose
+ * own hold it leaves alone. */
+static void an_owner_that_left_gets_nothing_nor_does_its_successor(void **state)
+{
+  struct Client c, next;
+  struct Connection con, next_con;
+  struct TJob t, nt;
+  uint64_t key;
+
+  (void)state;
+  client_init(&c, &con, 9);
+  assert_int_equal(thread_pool_init(2), 0);
+  set_gate(0);
+  cjob_init(&t);
+  assert_int_equal(store_job_hold(&t.job, &c), 0);
+  store_job_start(&t.job);
+  wait_inside(1);                      /* a worker is in run() */
+
+  store_job_client_gone(&c);           /* it exits */
+  assert_int_equal(cli_jobcookie(&c), 0);
+  LocalClientArray[9] = NULL;
+  client_init(&next, &next_con, 9);    /* the descriptor, reused */
+  cjob_init(&nt);
+  assert_int_equal(store_job_hold(&nt.job, &next), 0);
+  key = cli_jobcookie(&next);
+
+  set_gate(1);
+  poll_until_done(&t);
+  assert_finished(&t, 1);
+  assert_null(t.answered);
+  assert_int_equal(nresumed, 0);
+  assert_int_equal(cli_jobcookie(&next), key);   /* still holding for its own */
+
+  store_job_start(&nt.job);
+  poll_until_done(&nt);
+  assert_ptr_equal(nt.answered, &next);
+  assert_int_equal(nresumed, 1);
+  assert_ptr_equal(resumed[0], &next);
+}
+
+/** The key, not the hook, is what keeps an answer from a stranger: a
+ * successor on the same descriptor gets nothing even if the client's going
+ * was never reported (a path that missed store_job_client_gone()). */
+static void a_successor_on_the_descriptor_never_matches(void **state)
+{
+  struct Client c, next;
+  struct Connection con, next_con;
+  struct TJob t;
+
+  (void)state;
+  client_init(&c, &con, 11);
+  assert_int_equal(thread_pool_init(2), 0);
+  set_gate(0);
+  cjob_init(&t);
+  assert_int_equal(store_job_hold(&t.job, &c), 0);
+  store_job_start(&t.job);
+  wait_inside(1);
+  client_init(&next, &next_con, 11);   /* replaced, unreported */
+
+  set_gate(1);
+  poll_until_done(&t);
+  assert_finished(&t, 1);
+  assert_null(t.answered);
+  assert_int_equal(nresumed, 0);
+}
+
+/** A job queued in the pool whose owner leaves is cancelled there: its
+ * handle back at once, never run, answered once to nobody. */
+static void a_queued_job_whose_owner_left_never_runs(void **state)
+{
+  struct Client c;
+  struct Connection con;
+  struct TJob t;
+
+  (void)state;
+  client_init(&c, &con, 4);
+  assert_int_equal(thread_pool_init(2), 0);
+  set_gate(0);
+  hold_workers(2);
+  cjob_init(&t);
+  assert_int_equal(store_job_hold(&t.job, &c), 0);
+  store_job_start(&t.job);
+
+  store_job_client_gone(&c);
+  assert_int_equal(t.abandons, 1);
+  assert_int_equal(dones_of(&t), 0);
+  assert_int_equal(cli_jobcookie(&c), 0);
+
+  set_gate(1);
+  poll_until_done(&t);
+  assert_finished(&t, 0);
+  assert_null(t.answered);
+  assert_int_equal(nresumed, 0);
+  store_job_client_gone(&c);           /* a second time: nothing */
+}
+
+/** With the waiting list full the job is not run, and its owner is
+ * answered at once: done(job, 0) finds it, and its hold ends there. */
+static void a_refused_job_answers_its_owner_and_ends_the_hold(void **state)
+{
+  static struct TJob t[STORE_JOBS_WAIT_MAX + 1];
+  struct Client c;
+  struct Connection con;
+  struct TJob mine;
+  int i, link;
+
+  (void)state;
+  client_init(&c, &con, 5);
+  assert_int_equal(thread_pool_init(2), 0);
+  set_gate(0);
+  for (i = 0; i < STORE_JOBS_WAIT_MAX + 1; i++) {
+    tjob_init(&t[i], &link);
+    store_job_start(&t[i].job);
+  }
+  wait_inside(1);
+
+  cjob_init(&mine);
+  assert_int_equal(store_job_hold(&mine.job, &c), 0);
+  store_job_start(&mine.job);
+  assert_finished(&mine, 0);           /* before store_job_start() returned */
+  assert_ptr_equal(mine.answered, &c);
+  assert_int_equal(cli_jobcookie(&c), 0);
+  assert_int_equal(nresumed, 1);
+
+  set_gate(1);
+  for (i = 0; i < STORE_JOBS_WAIT_MAX + 1; i++)
+    poll_until_done(&t[i]);
+}
+
+/** A client whose socket died before the answer is not answered, and is
+ * not held any more. */
+static void a_dead_owner_is_not_answered(void **state)
+{
+  struct Client c;
+  struct Connection con;
+  struct TJob t;
+
+  (void)state;
+  client_init(&c, &con, 6);
+  assert_int_equal(thread_pool_init(2), 0);
+  set_gate(0);
+  cjob_init(&t);
+  assert_int_equal(store_job_hold(&t.job, &c), 0);
+  store_job_start(&t.job);
+  wait_inside(1);
+  SetFlag(&c, FLAG_DEADSOCKET);
+  set_gate(1);
+  poll_until_done(&t);
+  assert_finished(&t, 1);
+  assert_null(t.answered);
+  assert_int_equal(cli_jobcookie(&c), 0);
+  assert_int_equal(nresumed, 0);
+}
+
+/** The store closes (DIE, RESTART): a waiting job of a client is answered
+ * as not run -- to its client, whose hold ends -- before
+ * store_jobs_quiesce() returns. */
+static void a_waiting_job_is_answered_when_the_store_closes(void **state)
+{
+  struct Client c;
+  struct Connection con;
+  struct TJob running, mine;
+  int link;
+
+  (void)state;
+  client_init(&c, &con, 8);
+  assert_int_equal(thread_pool_init(2), 0);
+  assert_int_equal(store_jobs_cap(), 1);
+  tjob_init(&running, &link);
+  set_gate(0);
+  store_job_start(&running.job);
+  wait_inside(1);
+  cjob_init(&mine);
+  assert_int_equal(store_job_hold(&mine.job, &c), 0);
+  store_job_start(&mine.job);          /* waits for a place */
+  set_gate(1);
+  store_jobs_quiesce();
+  assert_finished(&mine, 0);
+  assert_ptr_equal(mine.answered, &c);
+  assert_int_equal(cli_jobcookie(&c), 0);
+  assert_int_equal(nresumed, 1);
+  poll_until_done(&running);
+}
+
 /* ---- the stress case ---- */
 
 static unsigned int stress_rng;
@@ -696,6 +1073,7 @@ static void *stress_other_work(void *arg)
 
 #define STRESS_JOBS 3000
 #define STRESS_LINKS 5
+#define STRESS_OWNERS 5
 
 /** One round: STRESS_JOBS jobs on a pool of four, the gate open.  After
  * each start the main thread does one of: nothing, a poll, a "server
@@ -723,6 +1101,9 @@ static void stress_round(unsigned int seed, int *ran_worker, int *ran_main,
     int *link = &links[stress_rand(STRESS_LINKS)];
 
     tjob_init(t, link);
+    /* Half the jobs have an owner too (a key, 1 to STRESS_OWNERS). */
+    if (stress_rand(2))
+      t->job.owner = 1 + stress_rand(STRESS_OWNERS);
     t->spin = (int)stress_rand(4);
     store_job_start(&t->job);
 
@@ -743,7 +1124,20 @@ static void stress_round(unsigned int seed, int *ran_worker, int *ran_main,
       store_jobs_link_gone(gone);
       break;
     }
-    case 3: case 4:
+    case 3: {
+      uint64_t gone = 1 + stress_rand(STRESS_OWNERS);
+
+      for (k = (int)stress_rand(3); k > 0; k--)
+        sched_yield();
+      while (first_open <= i && jobs[first_open].dones)
+        first_open++;
+      for (k = first_open; k <= i; k++)
+        if (!jobs[k].dones && jobs[k].job.owner == gone)
+          jobs[k].owner_left = 1;
+      store_jobs_owner_gone(gone);
+      break;
+    }
+    case 4:
       thread_pool_poll();
       break;
     case 5:
@@ -783,9 +1177,11 @@ static void stress_round(unsigned int seed, int *ran_worker, int *ran_main,
       assert_true(t->run_muted);
     if (t->link_left)
       assert_null(t->done_link);
-    if (t->link_left && t->runs && !t->run_on_main)
+    if (t->owner_left)
+      assert_int_equal(t->done_owner, 0);
+    if ((t->link_left || t->owner_left) && t->runs && !t->run_on_main)
       (*ran_unlinked)++;      /* the cancel came too late: a worker had it */
-    else if (t->runs)
+    else if (t->runs && !t->owner_left)
       assert_non_null(t->done_link);
     if (t->abandons)
       (*cancelled)++;
@@ -846,6 +1242,24 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_cancelled_job_survives_the_pool_shutdown,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_pool_shutdown_frees_a_queued_job_once,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_job_whose_owner_left_is_not_answered,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(the_answer_goes_to_the_owner,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(without_a_pool_the_owner_is_answered_at_once,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(an_owner_that_left_gets_nothing_nor_does_its_successor,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_successor_on_the_descriptor_never_matches,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_queued_job_whose_owner_left_never_runs,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_refused_job_answers_its_owner_and_ends_the_hold,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_dead_owner_is_not_answered,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_waiting_job_is_answered_when_the_store_closes,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_cancel_racing_a_worker_is_still_exactly_once,
                                     case_setup, case_teardown),

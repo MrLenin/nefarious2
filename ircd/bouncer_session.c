@@ -79,6 +79,7 @@
 #include "replay.h"
 #include "s_auth.h"
 #include "s_bsd.h"
+#include "store_job.h"
 #include "parse.h"
 #include "s_conf.h"
 #include "s_debug.h"
@@ -9301,6 +9302,11 @@ static int bounce_hold_session(struct Client *cptr,
   cli_opercookie(cptr) = 0;
   ClearSetHostPending(cptr);
   cli_checkcookie(cptr) = 0;
+  /* So does a store job of the socket's (a SEARCH in=<target> scan): its
+   * answer was for that socket, it finds nobody (store_job.h), and one no
+   * worker has started is not run.  The revive's chathistory_forget_client()
+   * covers a ghost that skipped this. */
+  store_job_client_gone(cptr);
 
   /* Close the socket but keep the client structure alive.
    * Note: We do NOT call exit_client() here - that would destroy the client.

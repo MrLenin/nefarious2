@@ -5714,12 +5714,20 @@ struct SearchAggPart {
  *  - a REDACT (complete_redact_fed) is an action the user took: it still
  *    applies (its REDACT reaches the channel's members, the new connection
  *    among them), but its answer is not the new connection's line's -- the
- *    label goes, so a FAIL is sent unlabeled.
+ *    label goes, so a FAIL is sent unlabeled;
+ *  - a store job of its, a scan for its SEARCH in=<target>
+ *    (store_job_client_gone()): its answer goes nowhere, and a scan no
+ *    worker has started is cancelled.
+ * Called from exit_one_client() too, as the client exits.
  * Nothing is sent here. */
 void chathistory_forget_client(struct Client *sptr)
 {
   char yxx[6];
   int i;
+
+  /* A store job of its (a SEARCH in=<target> scan) answers nobody, and is
+   * not run if no worker has started it; its hold on the input ends. */
+  store_job_client_gone(sptr);
 
   if (!sptr || !IsUser(sptr) || !cli_user(sptr) || !cli_user(sptr)->server)
     return;

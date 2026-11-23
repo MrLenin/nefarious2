@@ -967,7 +967,8 @@ paste_listener_cmocka: $(PASTE_LISTENER_CMOCKA_OBJS)
 # abandon() then done() exactly once when the link leaves, the store closes
 # or the pool shuts down.  Links the real ../store_job.o and
 # ../thread_pool.o; DoMalloc() and the per-thread log mute live in the test.
-STORE_JOB_CMOCKA_OBJS = store_job_cmocka.o ../store_job.o ../thread_pool.o
+STORE_JOB_CMOCKA_OBJS = store_job_cmocka.o ../store_job.o ../store_job_client.o \
+	../thread_pool.o
 store_job_cmocka: $(STORE_JOB_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(STORE_JOB_CMOCKA_OBJS) $(CMOCKA_LIBS) -lpthread
 

@@ -18,9 +18,9 @@
 /** @file
  * @brief A read of a store, run on the thread pool (store_job.h).
  *
- * Who owns what.  The two lists and the link of every job belong to the
- * main thread.  A job's state is the one thing a worker and the main
- * thread both write, under job_mutex:
+ * Who owns what.  The two lists and the link and owner of every job
+ * belong to the main thread.  A job's state is the one thing a worker and
+ * the main thread both write, under job_mutex:
  *
  *   NEW -> WAITING -> QUEUED -> RUNNING -> RAN        (worker ran it)
  *                     QUEUED -> CANCELLED             (main thread)
@@ -42,6 +42,7 @@
 #include "thread_pool.h"
 
 #include <stddef.h>
+#include <stdint.h>
 #include <time.h>
 
 enum {
@@ -320,28 +321,58 @@ static int cancel_queued(struct StoreJob *job)
   return cancelled;
 }
 
-void store_jobs_link_gone(const void *link)
+/** Is @a job for the server @a link, or the client whose key is
+ * @a owner (one of the two given)? */
+static int job_is_for(const struct StoreJob *job, const void *link,
+                      uint64_t owner)
+{
+  return link ? job->link == link : job->owner == owner;
+}
+
+/** @a job's server (@a link given) or owner has gone. */
+static void lose(struct StoreJob *job, const void *link)
+{
+  if (link)
+    job->link = NULL;
+  else
+    job->owner = 0;
+}
+
+/** The server @a link, or the client whose key is @a owner, has gone: its
+ * jobs lose it.  One waiting here is dropped at once, one queued in the
+ * pool is cancelled there, one a worker runs is answered to nobody. */
+static void jobs_gone(const void *link, uint64_t owner)
 {
   struct StoreJob *job, *next;
 
-  if (!link)
-    return;
   for (job = wait_head; job; job = next) {
     next = job->sj_next;
-    if (job->link != link)
+    if (!job_is_for(job, link, owner))
       continue;
     wait_del(job);
-    job->link = NULL;
+    lose(job, link);
     abandon(job);
     job->ops->done(job, 0);
   }
   for (job = pool_jobs; job; job = job->sj_next) {
-    if (job->link != link)
+    if (!job_is_for(job, link, owner))
       continue;
-    job->link = NULL;       /* done() sends nothing */
+    lose(job, link);        /* done() sends nothing */
     if (cancel_queued(job))
       abandon(job);         /* and the read is not worth running */
   }
+}
+
+void store_jobs_link_gone(const void *link)
+{
+  if (link)
+    jobs_gone(link, 0);
+}
+
+void store_jobs_owner_gone(uint64_t owner)
+{
+  if (owner)
+    jobs_gone(NULL, owner);
 }
 
 void store_jobs_quiesce(void)
@@ -384,6 +415,11 @@ void store_job_start(struct StoreJob *job)
 void store_jobs_link_gone(const void *link)
 {
   (void)link;
+}
+
+void store_jobs_owner_gone(uint64_t owner)
+{
+  (void)owner;
 }
 
 void store_jobs_quiesce(void)

@@ -342,6 +342,7 @@ IRCD_SRC = \
 	shun.c \
 	ssl.c \
 	store_job.c \
+	store_job_client.c \
 	thread_pool.c \
 	webpush.c \
 	webpush_store.c \

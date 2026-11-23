@@ -1456,14 +1456,26 @@ static int input_held(struct Client *cptr)
 
 /** Must @a cptr's queued lines wait for the answer to an earlier command
  * of its that is being computed off the main thread (an OPER or SETHOST
- * password check, ircd_crypt_verify_async())?  Lines parsed meanwhile
- * would be answered first, and a client (or a test) that reads replies in
- * order would take them for the earlier command's.
+ * password check, ircd_crypt_verify_async(); a store read it owns,
+ * store_job_hold())?  Lines parsed meanwhile would be answered first, and
+ * a client (or a test) that reads replies in order would take them for
+ * the earlier command's.
+ *
+ * Every such wait is bounded by its job (a hash; a store read's row and
+ * byte budgets, and CHATHISTORY_TIMEOUT for one that waits for a worker),
+ * and the hold changes nothing else: the client's socket is still read,
+ * so any line it sends -- a PONG -- keeps it from a ping timeout; its
+ * lines are charged to its flood allowance when they are parsed, after
+ * the answer; and its receive queue is bounded as always, a client that
+ * sends more than that meanwhile is dropped for flooding.  A QUIT waits
+ * its turn behind the answer; a closed socket ends the client at once,
+ * and with it the wait (store_job_client_gone()).
  * @param[in] cptr A local client whose queue holds a line.
  * @return Non-zero when its lines must wait. */
 static int input_awaits_answer(struct Client *cptr)
 {
-  return IsOperPending(cptr) || IsSetHostPending(cptr);
+  return IsOperPending(cptr) || IsSetHostPending(cptr)
+         || cli_jobcookie(cptr) != 0;
 }
 
 /** The off-thread answer @a cptr's input waited for has been sent

@@ -18,7 +18,8 @@
 /** @file
  * @brief A read of a store, run on the thread pool.
  *
- * A long read (the federated SEARCH responder's scan) leaves the main
+ * A long read (the federated SEARCH responder's scan, a client's own
+ * SEARCH in=<target>) leaves the main
  * loop: the main thread fills a job with everything the read needs,
  * store_job_start() hands it to a thread pool worker, and the answer is
  * sent from the main thread when the worker is done.  Everything else
@@ -37,7 +38,9 @@
  *    two, and frees the job.  It may come after the store has closed (a
  *    DIE), so it touches memory and the link only.  @a ran says whether
  *    run() was called; the job's link is NULL when the server the answer
- *    was for has left (store_jobs_link_gone): nothing is sent then.
+ *    was for has left (store_jobs_link_gone): nothing is sent then.  A
+ *    job a local client owns (store_job_hold) finds it with
+ *    store_job_owner(), which answers NULL when it has gone.
  *
  * A job runs on the main thread, inside store_job_start(), when there is
  * no thread pool, or the pool is not running or refuses the job: the read
@@ -57,9 +60,11 @@
 #ifndef INCLUDED_store_job_h
 #define INCLUDED_store_job_h
 
+#include <stdint.h>
 #include <time.h>
 
 struct StoreJob;
+struct Client;
 
 /** What a job is made of; see the file comment for who calls what. */
 struct StoreJobOps {
@@ -73,12 +78,19 @@ struct StoreJobOps {
 };
 
 /** One job: the head of the caller's own struct.  The caller sets
- * @a ops and @a link and leaves the rest alone. */
+ * @a ops, and @a link or (store_job_hold()) the owner, and leaves the
+ * rest alone. */
 struct StoreJob {
   const struct StoreJobOps *ops;
   /** The server the answer is for; NULL once it has left.  The main
    * thread's: run() must not read it. */
   const void *link;
+  /** The local client the answer is for, by the key store_job_hold() gave
+   * it; 0 for none, and once that client has gone
+   * (store_jobs_owner_gone()).  The main thread's, as @a link is. */
+  uint64_t owner;
+  /** The owner's descriptor when the job was started (store_job_hold()). */
+  int owner_fd;
   /** When nobody waits for the answer any more (0: never).  A job still
    * on the waiting list then is abandoned, not run: done(job, 0). */
   time_t expire;
@@ -100,6 +112,40 @@ extern void store_job_start(struct StoreJob *job);
 /** The server @a link has left (main thread): the jobs whose answer was
  * for it lose their link.  One no worker has started is cancelled. */
 extern void store_jobs_link_gone(const void *link);
+
+/** The client whose key is @a owner has gone (main thread): its jobs lose
+ * their owner, as store_jobs_link_gone() does for a server.  One no worker
+ * has started is cancelled. */
+extern void store_jobs_owner_gone(uint64_t owner);
+
+/* A job owned by a local client (store_job_client.c).  The client's later
+ * lines wait for the answer: from store_job_hold() until done() takes the
+ * owner back with store_job_owner(), or the client goes
+ * (store_job_client_gone()), nothing more it sent is parsed
+ * (s_bsd.c, input_awaits_answer()).  So a client has at most one such job,
+ * and its replies stay in the order it asked.
+ *
+ * The owner is found again by its descriptor and a key that is never
+ * given twice (a counter, cli_jobcookie()).  A descriptor alone is reused
+ * by the next connection, a client's memory by the next client; the key
+ * is cleared when its client exits, is held by the bouncer or revived,
+ * so a job finds the connection that asked, or nobody. */
+
+/** Make @a cptr, a local client, the owner of @a job, which is not
+ * started yet, and hold its later input until done() calls
+ * store_job_owner().
+ * @return 0, or -1 when @a cptr has a job already (nothing changed). */
+extern int store_job_hold(struct StoreJob *job, struct Client *cptr);
+
+/** For done(), once: the client that asked, its hold ended (the lines it
+ * sent meanwhile are parsed at the next timer pass, never inside done()),
+ * or NULL when it has gone -- nothing is sent then. */
+extern struct Client *store_job_owner(struct StoreJob *job);
+
+/** @a cptr's connection is going: it exits, the bouncer holds it, or a
+ * revive puts a new connection on it.  Its job, if it has one, answers
+ * nobody, and is cancelled if no worker has started it; its hold ends. */
+extern void store_job_client_gone(struct Client *cptr);
 
 /** The store is about to close (main thread): cancel every job no worker
  * has started and wait for the ones a worker is running.  When this
