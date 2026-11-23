@@ -122,6 +122,7 @@ void stale_marks_resync_progress(enum stale_store_id id, const char *text)
 
 static struct Client peer, other;          /* two direct links */
 static struct Server me_serv, peer_serv, other_serv;
+static struct Connection peer_con, other_con;
 static struct DLink link_peer, link_other;
 
 #define LINES 512
@@ -147,21 +148,39 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
   va_end(vl);
 }
 
+/* The broadcast's link filter (sendcmdto_serv_v3_skip()). */
+static int (*v3_skip)(struct Client *link, const void *arg);
+static const void *v3_skip_arg;
+
+void sendcmdto_serv_v3_skip(int (*skip)(struct Client *link, const void *arg),
+                            const void *arg)
+{
+  v3_skip = skip;
+  v3_skip_arg = arg;
+}
+
+/** The broadcast, with send.c's own per-link rules: every direct link but
+ * the one @a one came from, IRCv3-aware, not burst-gated, and not one the
+ * filter leaves out. */
 void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
                               const char *tok, struct Client *one,
                               const char *pattern, ...)
 {
-  struct Client *links[2] = { &peer, &other };
-  int i;
+  struct DLink *lp;
 
   (void)from; (void)cmd; (void)tok;
-  for (i = 0; i < 2; i++) {
+  for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+    struct Client *link = lp->value.cptr;
     va_list vl;
 
-    if (links[i] == one || !IsIRCv3Aware(links[i]))
+    if (one && link == cli_from(one))
+      continue;
+    if (!IsIRCv3Aware(link) || IsBurstGated(link))
+      continue;
+    if (v3_skip && v3_skip(link, v3_skip_arg))
       continue;
     va_start(vl, pattern);
-    keep(links[i], pattern, vl);
+    keep(link, pattern, vl);
     va_end(vl);
   }
 }
@@ -284,12 +303,15 @@ static struct md_version version(uint64_t ms, const char *value)
 /* Setup                                                               */
 /* ------------------------------------------------------------------ */
 
-static void fake_link(struct Client *c, struct Server *s, const char *name,
-                      struct DLink *dl)
+static void fake_link(struct Client *c, struct Server *s, struct Connection *con,
+                      const char *name, struct DLink *dl)
 {
   memset(c, 0, sizeof(*c));
   memset(s, 0, sizeof(*s));
+  memset(con, 0, sizeof(*con));
   c->cli_serv = s;
+  c->cli_connect = con;
+  con->con_client = c;
   s->up = &me;
   snprintf(c->cli_name, sizeof(c->cli_name), "%s", name);
   cli_status(c) = STAT_SERVER;
@@ -304,8 +326,10 @@ static int setup(void **state)
   memset(&me, 0, sizeof(me));
   memset(&me_serv, 0, sizeof(me_serv));
   me.cli_serv = &me_serv;
-  fake_link(&peer, &peer_serv, "hub.example", &link_peer);
-  fake_link(&other, &other_serv, "other.example", &link_other);
+  fake_link(&peer, &peer_serv, &peer_con, "hub.example", &link_peer);
+  fake_link(&other, &other_serv, &other_con, "other.example", &link_other);
+  v3_skip = NULL;
+  v3_skip_arg = NULL;
   link_peer.next = &link_other;
   link_other.prev = &link_peer;
   me_serv.down = &link_peer;
@@ -380,6 +404,37 @@ static void pre_absence_rows_are_withheld_from_the_peer(void **state)
 
   metadata_emit_versioned(&me, &other, NULL, "ann", "k", &pre);
   assert_int_equal(count_to(&other, "=ann"), 3);
+}
+
+/** A broadcast held back from the peer goes to every other link exactly
+ * as the broadcast would: not to a burst-gated link, not back toward the
+ * link a relayed row came from (whoever its origin behind that link). */
+static void a_withheld_broadcast_keeps_the_broadcast_rules(void **state)
+{
+  struct md_version pre = version(PRE, "old"), post = version(POST, "new");
+  struct Client behind_other;                /* a client behind other */
+
+  memset(&behind_other, 0, sizeof(behind_other));
+  behind_other.cli_connect = &other_con;
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+
+  SetBurstGated(&other);
+  metadata_emit_versioned(&me, NULL, NULL, "ann", "k", &pre);
+  metadata_emit_versioned(&me, NULL, NULL, "ann", "k", &post);
+  assert_int_equal(count_to(&other, "=ann"), 0);
+  assert_int_equal(count_to(&peer, "=ann"), 1);       /* post only */
+  ClrFlag(&other, FLAG_BURST_GATED);
+
+  nsent = 0;
+  metadata_emit_versioned(&behind_other, NULL, &behind_other, "ann", "k", &pre);
+  assert_int_equal(count_to(&other, "=ann"), 0);
+  assert_int_equal(count_to(&peer, "=ann"), 0);
+  metadata_emit_versioned(&behind_other, NULL, &behind_other, "ann", "k", &post);
+  assert_int_equal(count_to(&other, "=ann"), 0);
+  assert_int_equal(count_to(&peer, "=ann"), 1);
+
+  /* The filter is set only for the broadcast that needs it. */
+  assert_null(v3_skip);
 }
 
 /** Without a resync nothing is withheld. */
@@ -653,6 +708,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(pre_absence_rows_are_withheld_from_the_peer, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_withheld_broadcast_keeps_the_broadcast_rules, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_resync_nothing_is_withheld, setup, teardown),
     cmocka_unit_test_setup_teardown(a_legacy_link_cannot_resync, setup, teardown),
     cmocka_unit_test_setup_teardown(the_sweep_replaces_per_account, setup, teardown),

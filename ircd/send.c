@@ -2928,6 +2928,17 @@ void sendcmdto_serv_butone(struct Client *from, const char *cmd,
  * msgq_make calls + the dispatch loop); refactor to a shared inner helper
  * if either function grows nontrivially.
  */
+/** The link filter sendcmdto_serv_v3_skip() set (NULL: none). */
+static int (*v3_skip)(struct Client *link, const void *arg);
+static const void *v3_skip_arg;
+
+void sendcmdto_serv_v3_skip(int (*skip)(struct Client *link, const void *arg),
+                            const void *arg)
+{
+  v3_skip = skip;
+  v3_skip_arg = arg;
+}
+
 void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
                               const char *tok, struct Client *one,
                               const char *pattern, ...)
@@ -3046,6 +3057,8 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
     if (!IsIRCv3Aware(lp->value.cptr))
       continue;
     if (IsBurstGated(lp->value.cptr))
+      continue;
+    if (v3_skip && v3_skip(lp->value.cptr, v3_skip_arg))
       continue;
     if (mb_alias && lp->value.cptr == primary_dir)
       send_buffer(lp->value.cptr, mb_alias, 0);

@@ -230,6 +230,15 @@ extern void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
 				     const char *tok, struct Client *one,
 				     const char *pattern, ...);
 
+/** A link filter for sendcmdto_serv_butone_v3(): while one is set, the
+ * broadcast also leaves out every link for which @a skip(link, @a arg)
+ * is non-zero, and applies every other rule of its own unchanged.  For a
+ * line that must not reach some links (the stale-data resync's withheld
+ * rows): set it, broadcast, then clear it with (NULL, NULL). */
+extern void sendcmdto_serv_v3_skip(int (*skip)(struct Client *link,
+                                               const void *arg),
+                                   const void *arg);
+
 /* Send command to all NON-IRCv3-aware (legacy) servers except one.
  *
  * Inverse of sendcmdto_serv_butone_v3.  Use ONLY for wire shapes a legacy

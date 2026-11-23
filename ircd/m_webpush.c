@@ -58,7 +58,6 @@
 #include "numeric.h"
 #include "numnicks.h"
 #include "s_user.h"
-#include "list.h"
 #include "webpush_resync.h"
 #include "send.h"
 #include "webpush.h"
@@ -2239,32 +2238,32 @@ void webpush_report_stats(struct Client *to, const struct StatDesc *sd, char *pa
  * @param[in] parv Argument vector.
  * @return 0 on success.
  */
+/** The relay's link filter (sendcmdto_serv_v3_skip()): a link a suspect
+ * store resyncs with, for a subscription armed before it went away. */
+static int wp_relay_withheld(struct Client *link, const void *arg)
+{
+  return webpush_resync_withheld(link, *(const long long *)arg);
+}
+
 /** Relay a subscription line ("R" or "B") to every server but @a except,
  * holding it back from a server a suspect store resyncs with when it was
- * armed before the store went away (webpush_resync.h). */
+ * armed before the store went away (webpush_resync.h): the same broadcast
+ * with that link filtered out, every other rule of it unchanged. */
 static void wp_relay_sub(struct Client *from, struct Client *except,
                          const char *sub, const char *account,
                          const char *endpoint, const char *p256dh,
                          const char *auth_secret, long long armed,
                          const char *keyid)
 {
-  struct DLink *lp;
+  int filtered = webpush_resync_withholding(armed);
 
-  if (!webpush_resync_withholding(armed)) {
-    sendcmdto_serv_butone_v3(from, CMD_WEBPUSH, except, "%s %s %s %s %s %lld %s",
-                             sub, account, endpoint, p256dh, auth_secret,
-                             armed, keyid);
-    return;
-  }
-  for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
-    struct Client *to = lp->value.cptr;
-
-    if (to == except || !IsServer(to) || !IsIRCv3Aware(to)
-        || webpush_resync_withheld(to, armed))
-      continue;
-    sendcmdto_one(from, CMD_WEBPUSH, to, "%s %s %s %s %s %lld %s",
-                  sub, account, endpoint, p256dh, auth_secret, armed, keyid);
-  }
+  if (filtered)
+    sendcmdto_serv_v3_skip(wp_relay_withheld, &armed);
+  sendcmdto_serv_butone_v3(from, CMD_WEBPUSH, except, "%s %s %s %s %s %lld %s",
+                           sub, account, endpoint, p256dh, auth_secret,
+                           armed, keyid);
+  if (filtered)
+    sendcmdto_serv_v3_skip(NULL, NULL);
 }
 
 int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])

@@ -121,6 +121,21 @@ static int mdsync_withheld(struct Client *link, const struct md_version *v)
   return st && st->resync && stale_row_pre_absence(v->st.ms, mdsync_resync_mark());
 }
 
+/** The broadcast filter while a pre-absence row goes out
+ * (sendcmdto_serv_v3_skip()): leave out every link whose resync is
+ * pending. */
+static int mdsync_resync_pending(struct Client *link, const void *arg)
+{
+  struct MdSyncLink *st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
+
+  (void)arg;
+  return st && st->resync;
+}
+
+static void mdsync_emit_lines(struct Client *src, struct Client *one,
+                              struct Client *butone, const char *account,
+                              const char *key, const struct md_version *v);
+
 /** Send one already-formatted MD =account line to its destination(s):
  * a single client/link when @a one is non-NULL, else every IRCv3-aware
  * server except @a butone. */
@@ -154,11 +169,6 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
                              struct Client *butone, const char *account,
                              const char *key, const struct md_version *v)
 {
-  char stamp_text[MD_STAMP_BUFSIZE];
-  char piece[MDSYNC_CHUNK_BYTES + 1];
-  const char *flag_base;
-  size_t sent, total;
-
   if (!src || !account || !key || !v)
     return;
 
@@ -175,21 +185,30 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
 
   /* The stale-data resync: a pre-absence row never goes to a link whose
    * resync is pending -- sent to it alone (burst, pull answer) or in a
-   * broadcast (a relay), which then goes link by link. */
+   * broadcast (a relay).  The broadcast is the same one with those links
+   * filtered out, so every other rule it applies to a link (the link the
+   * row came from, legacy links, a gated burst) still holds. */
   if (one && mdsync_withheld(one, v))
     return;
   if (!one && mdsync_resync_links
       && stale_row_pre_absence(v->st.ms, mdsync_resync_mark())) {
-    struct DLink *lp;
-
-    for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
-      struct Client *link = lp->value.cptr;
-
-      if (link != butone && IsServer(link) && IsIRCv3Aware(link))
-        metadata_emit_versioned(src, link, NULL, account, key, v);
-    }
+    sendcmdto_serv_v3_skip(mdsync_resync_pending, NULL);
+    mdsync_emit_lines(src, NULL, butone, account, key, v);
+    sendcmdto_serv_v3_skip(NULL, NULL);
     return;
   }
+  mdsync_emit_lines(src, one, butone, account, key, v);
+}
+
+/** metadata_emit_versioned()'s lines, once it has decided where they go. */
+static void mdsync_emit_lines(struct Client *src, struct Client *one,
+                              struct Client *butone, const char *account,
+                              const char *key, const struct md_version *v)
+{
+  char stamp_text[MD_STAMP_BUFSIZE];
+  char piece[MDSYNC_CHUNK_BYTES + 1];
+  const char *flag_base;
+  size_t sent, total;
 
   if (md_stamp_format(stamp_text, sizeof(stamp_text), &v->st) < 0)
     return;
