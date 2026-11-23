@@ -5604,6 +5604,64 @@ void batch_restore(struct Client *to, const struct BatchSave *save)
   }
 }
 
+/** Keep the label of the line being parsed for an answer that will come
+ * after the line (an asynchronous OPER, a store job's SEARCH): copied to
+ * @a label (of @a size; "" when there is none, or it was answered already)
+ * and marked answered, so the line itself sends no ACK.  The answer goes
+ * out under it with labeled_answer_begin().
+ * @param[in] sptr A local client, inside the line.
+ * @param[out] label Where the label is kept.
+ * @param[in] size Its size. */
+void labeled_answer_take(struct Client *sptr, char *label, size_t size)
+{
+  label[0] = '\0';
+  if (cli_label(sptr)[0] && !cli_label_responded(sptr)) {
+    ircd_strncpy(label, cli_label(sptr), size);
+    cli_label_responded(sptr) = 1;
+  }
+}
+
+/** Start sending the answer to an earlier line of @a sptr's, whose label
+ * labeled_answer_take() kept in @a label ("" for none).  By now the
+ * connection's own label is a later line's, or one answered already, and
+ * batches of that line may be open: both are set aside in @a st, and the
+ * answer is sent as it would have been inside its line -- under its own
+ * label, in none of the later line's batches, and, when @a lines says it
+ * may be more than one line and there is a label, in a labeled-response
+ * batch (labeled_batch_start()).  An answer that labels its own batch (a
+ * SEARCH) passes 0.  Nothing is labelled once labeled-response is no
+ * longer in use.  labeled_answer_end() ends it.
+ * @param[in] sptr A local client.
+ * @param[in] label The earlier line's label, or "".
+ * @param[in] lines Non-zero to open a labeled-response batch for it.
+ * @param[out] st The connection's own state, set aside. */
+void labeled_answer_begin(struct Client *sptr, const char *label, int lines,
+                          struct LabeledAnswer *st)
+{
+  memcpy(st->label, cli_label(sptr), sizeof(st->label));
+  st->responded = cli_label_responded(sptr);
+  batch_save(sptr, &st->batches);   /* this answer is not the current line's */
+  ircd_strncpy(cli_label(sptr), label, sizeof(st->label));
+  cli_label_responded(sptr) = 0;
+  st->batch = (lines && label[0]) ? labeled_batch_start(sptr) : 0;
+}
+
+/** End an answer labeled_answer_begin() started, as parse_client() ends a
+ * line: its labeled batch closed, or an ACK when nothing it sent carried
+ * the label; then the connection's own label and batches are put back.
+ * @param[in] sptr A local client.
+ * @param[in] st What labeled_answer_begin() set aside. */
+void labeled_answer_end(struct Client *sptr, struct LabeledAnswer *st)
+{
+  if (st->batch)
+    labeled_batch_end(sptr);
+  else if (cli_label(sptr)[0] && !cli_label_responded(sptr))
+    send_labeled_ack(sptr);
+  batch_restore(sptr, &st->batches);   /* ends anything the answer left open */
+  memcpy(cli_label(sptr), st->label, sizeof(st->label));
+  cli_label_responded(sptr) = st->responded;
+}
+
 /** A connection's capabilities go from @a before to @a after (CAP REQ,
  * CAP ACK, CAP CLEAR).  labeled-response and draft/multiline are a no-op
  * without batch, and so is an open batch without batch: whatever they

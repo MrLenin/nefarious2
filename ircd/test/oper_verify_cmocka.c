@@ -120,11 +120,13 @@ enum AuthorizationCheckResult attach_conf(struct Client *cptr, struct ConfItem *
   attached = aconf;
   return ACR_OK;
 }
-void batch_save(struct Client *cptr, struct BatchSave *save) {}
-void batch_restore(struct Client *cptr, const struct BatchSave *save) {}
-int labeled_batch_start(struct Client *cptr) { return 0; }
-void labeled_batch_end(struct Client *cptr) {}
-void send_labeled_ack(struct Client *cptr) {}
+void labeled_answer_take(struct Client *cptr, char *label, size_t size)
+{
+  label[0] = '\0';
+}
+void labeled_answer_begin(struct Client *cptr, const char *label, int lines,
+                          struct LabeledAnswer *st) {}
+void labeled_answer_end(struct Client *cptr, struct LabeledAnswer *st) {}
 /* do_oper() */
 void client_set_privs(struct Client *client, struct ConfItem *oper) {}
 void client_send_privs(struct Client *from, struct Client *to,

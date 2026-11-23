@@ -521,6 +521,15 @@ struct BatchSave;
 extern void batch_save(struct Client *to, struct BatchSave *save);
 extern void batch_restore(struct Client *to, const struct BatchSave *save);
 
+/* An answer that comes after its line (an asynchronous OPER, a store job's
+ * SEARCH): its line's label, kept when the line was parsed, and the answer
+ * sent under it later, as it would have been in the line. */
+struct LabeledAnswer;
+extern void labeled_answer_take(struct Client *sptr, char *label, size_t size);
+extern void labeled_answer_begin(struct Client *sptr, const char *label,
+                                 int lines, struct LabeledAnswer *st);
+extern void labeled_answer_end(struct Client *sptr, struct LabeledAnswer *st);
+
 struct CapSet;
 /** A CAP change from @a before to @a after: undo what labeled-response,
  * draft/multiline and an open batch leave on @a cptr when they go inert

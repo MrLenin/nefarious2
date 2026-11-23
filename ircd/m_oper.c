@@ -185,40 +185,12 @@ static int oper_live_reply(const char *why)
   return ERR_NOOPERHOST;
 }
 
-/** labeled-response for the asynchronous answer: the OPER line was not
- * ACKed (its label was kept in the context); its answer -- several lines
- * on success, one on failure -- goes out under that label, in a
- * labeled-response batch, as a synchronous OPER's would.  The connection's
- * own label state (a later line's) is put back afterwards.  Nothing is
- * labelled once labeled-response is no longer in use. */
-struct oper_label_state {
-  char label[64];
-  unsigned char responded;
-  struct BatchSave batches;   /* the connection's open batches, set aside */
-  int batch;
-};
-
-static void oper_answer_begin(struct Client *sptr, const char *label,
-                              struct oper_label_state *st)
-{
-  memcpy(st->label, cli_label(sptr), sizeof(st->label));
-  st->responded = cli_label_responded(sptr);
-  batch_save(sptr, &st->batches);   /* this answer is not the current line's */
-  ircd_strncpy(cli_label(sptr), label, sizeof(st->label));
-  cli_label_responded(sptr) = 0;
-  st->batch = label[0] ? labeled_batch_start(sptr) : 0;
-}
-
-static void oper_answer_end(struct Client *sptr, struct oper_label_state *st)
-{
-  if (st->batch)
-    labeled_batch_end(sptr);
-  else if (cli_label(sptr)[0] && !cli_label_responded(sptr))
-    send_labeled_ack(sptr);
-  batch_restore(sptr, &st->batches);   /* ends anything the answer left open */
-  memcpy(cli_label(sptr), st->label, sizeof(st->label));
-  cli_label_responded(sptr) = st->responded;
-}
+/* labeled-response for the asynchronous answer: the OPER line was not
+ * ACKed (labeled_answer_take() kept its label in the context); its answer
+ * -- several lines on success, one on failure -- goes out under that
+ * label, in a labeled-response batch, as a synchronous OPER's would
+ * (labeled_answer_begin(), send.c).  The connection's own label state (a
+ * later line's) is put back afterwards. */
 
 /**
  * Callback invoked when async OPER password verification completes.
@@ -228,7 +200,7 @@ static void oper_password_verified(int result, void *arg)
 {
   struct oper_verify_ctx *ctx = arg;
   struct Client *sptr;
-  struct oper_label_state st;
+  struct LabeledAnswer st;
   struct ConfItem *aconf = NULL;
   const char *why = "";
 
@@ -258,7 +230,7 @@ static void oper_password_verified(int result, void *arg)
   cli_opercookie(sptr) = 0;
   client_input_resume(sptr);
 
-  oper_answer_begin(sptr, ctx->label, &st);
+  labeled_answer_begin(sptr, ctx->label, 1, &st);
   if (result == CRYPT_VERIFY_MATCH
       && !(aconf = oper_live_block(sptr, ctx->name, ctx->passwd, &why))) {
     /* The password matched the block as it was; the configuration in force
@@ -278,7 +250,7 @@ static void oper_password_verified(int result, void *arg)
         sendto_opmask_butone_global(&me, SNO_OLDREALOP,
             "Failed OPER attempt by %s (%s@%s) (attach failed after async)",
             cli_name(sptr), cli_user(sptr)->username, cli_user(sptr)->realhost);
-        oper_answer_end(sptr, &st);
+        labeled_answer_end(sptr, &st);
         oper_ctx_free(ctx);
         return;
       }
@@ -297,7 +269,7 @@ static void oper_password_verified(int result, void *arg)
     Debug((DEBUG_INFO, "oper_password_verified: OPER failed for %s",
            cli_name(sptr)));
   }
-  oper_answer_end(sptr, &st);
+  labeled_answer_end(sptr, &st);
 
   oper_ctx_free(ctx);
 }
@@ -571,10 +543,7 @@ int can_oper(struct Client *cptr, struct Client *sptr, char *name,
        * its label for it, and send no ACK now. */
       SetOperPending(sptr);
       cli_opercookie(sptr) = ctx->cookie;
-      if (cli_label(sptr)[0] && !cli_label_responded(sptr)) {
-        ircd_strncpy(ctx->label, cli_label(sptr), sizeof(ctx->label));
-        cli_label_responded(sptr) = 1;
-      }
+      labeled_answer_take(sptr, ctx->label, sizeof(ctx->label));
       Debug((DEBUG_INFO, "can_oper: started async verification for %s",
              cli_name(sptr)));
       *_aconf = aconf;

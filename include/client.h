@@ -470,6 +470,15 @@ struct BatchSave {
   unsigned char depth, over, labeled, adopted;
   struct BatchHold *hold;   /**< a deferred labeled batch's held lines, set aside */
 };
+/** The labeled-response state of whatever line a connection is on, set
+ * aside while the answer to an earlier line goes out under that line's
+ * own label (labeled_answer_begin()/labeled_answer_end(), send.c). */
+struct LabeledAnswer {
+  char label[64];               /**< the connection's label meanwhile */
+  unsigned char responded;      /**< and whether it was answered */
+  struct BatchSave batches;     /**< the connection's open batches */
+  int batch;                    /**< a labeled batch was opened for the answer */
+};
 
 struct Connection
 {
