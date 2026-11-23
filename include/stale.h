@@ -52,6 +52,10 @@ extern time_t stale_limit(void);
 /** The smallest limit honoured, in seconds: a lower setting reads as this. */
 #define STALE_LIMIT_MIN 60
 
+/** The largest mark a store's row may hold (unix seconds): the last second
+ * of year 9999.  A larger one is not a time, and the row does not parse. */
+#define STALE_MARK_MAX 253402300799LL
+
 /** How far in the future (seconds) a last-linked mark may be before the
  * clock that wrote it, and the store with it, is not trusted. */
 #define STALE_FUTURE_SKEW 120
@@ -106,6 +110,9 @@ struct stale_store {
   struct stale_marks m;
   int open;              /**< the store is open (its feature on, opened) */
   int resyncing;         /**< a resync with a current peer is under way */
+  int unreadable;        /**< its marks could not be read, or did not
+                          *   parse: what it is is not known, so it never
+                          *   claims, and its row is left as it is */
 };
 
 /** What a store is (stale_state_of()). */
@@ -134,7 +141,8 @@ extern int stale_store_claims(const struct stale_marks *m, time_t now,
 
 /** Does this server claim its stores current (the C flag of its SERVER
  * line)?  At least one of the @a n stores is open, and every open one
- * claims (stale_store_claims()); a store that is not open is ignored. */
+ * claims (stale_store_claims()) and has readable marks; a store that is
+ * not open is ignored. */
 extern int stale_claim(const struct stale_store *stores, int n, time_t now,
                        time_t limit);
 

@@ -10,7 +10,9 @@
  *  - a store that is not open (its feature off, or not opened) is neither
  *    read nor written, and does not count for the claim;
  *  - the row is written whole ("<linked> <created> <suspect_since>
- *    <stale_mark>"); one that does not parse is taken as absent;
+ *    <stale_mark>"); one that cannot be read, or does not parse (a mark
+ *    out of range included), is not taken as absent: it is left as it is,
+ *    and the store never claims;
  *  - STATS stale shows the limit, the claim and each store's marks;
  *  - a link coming up when none was linked ends isolation: a store whose
  *    linked mark is stale becomes suspect (persisted, durably, before
@@ -82,11 +84,14 @@ void debug(int level, const char *form, ...) { (void)level; (void)form; }
 /* Two stores: one row each, and how often each was written. */
 static char md_row[128], wp_row[128];
 static int md_has, wp_has, md_puts, wp_puts, md_durable;
+static int md_get_rc;   /**< non-zero: what a read of the row returns */
 
 int metadata_meta_get(const char *name, char *out, size_t outsz)
 {
   assert_string_equal(name, STALE_MARKS_ROW);
   assert_true(metadata_open);
+  if (md_get_rc)
+    return md_get_rc;
   if (!md_has)
     return 0;
   snprintf(out, outsz, "%s", md_row);
@@ -209,6 +214,7 @@ static int setup(void **state)
   metadata_on = webpush_on = 1;
   metadata_open = webpush_open = 1;
   md_has = wp_has = 0;
+  md_get_rc = 0;
   md_puts = wp_puts = 0;
   md_durable = 0;
   report[0] = '\0';
@@ -258,17 +264,91 @@ static void a_stored_row_is_read(void **state)
   assert_int_equal(s->m.stale_mark, T0 - 20 * DAY);
 }
 
-/** A row that does not parse is taken as absent: a fresh one replaces it. */
-static void a_row_that_does_not_parse_is_replaced(void **state)
+/** The metadata store's marks are unusable (@a why set up by the caller):
+ * its row is never written, nor rewritten fresh; it never claims, so the
+ * server does not (the web push store alone would); it never becomes
+ * suspect and never resyncs; the web push store goes on as ever. */
+static void unusable_marks_are_kept_and_never_claim(const char *row_before)
+{
+  const struct stale_store *s;
+
+  /* The web push store is current: alone, it would claim. */
+  snprintf(wp_row, sizeof(wp_row), "%ld %ld 0 0", (long)(T0 - 30),
+           (long)(T0 - 30 * DAY));
+  wp_has = 1;
+  stale_marks_load();
+  assert_int_equal(md_puts, 0);
+  assert_string_equal(md_row, row_before);
+  s = stale_marks_store(STALE_STORE_METADATA);
+  assert_true(s->open);
+  assert_true(s->unreadable);
+  assert_false(stale_marks_claim());
+
+  /* A link (a current peer), the minute, the last link going, shutdown:
+   * the metadata row is never touched; the web push row moves. */
+  CurrentTime = T0 + 20 * DAY;
+  link_up(peer("hub.example", 1));
+  assert_int_equal(begins, 0);
+  assert_false(s->resyncing);
+  CurrentTime += 60;
+  stale_marks_tick();
+  set_linked(0);
+  stale_marks_link_lost();
+  set_linked(1);
+  stale_marks_shutdown();
+  assert_int_equal(md_puts, 0);
+  assert_string_equal(md_row, row_before);
+  assert_true(wp_puts > 0);
+  assert_false(stale_marks_claim());
+
+  stale_report(&me, NULL, NULL);
+  assert_non_null(strstr(report, "metadata: marks unreadable"));
+}
+
+/** A row that does not parse is not taken as absent: kept as it is, and
+ * the store does not claim. */
+static void a_row_that_does_not_parse_is_kept(void **state)
 {
   snprintf(md_row, sizeof(md_row), "garbage");
   md_has = 1;
+  unusable_marks_are_kept_and_never_claim("garbage");
+}
+
+/** A row that cannot be read is not taken as absent either. */
+static void a_row_that_cannot_be_read_is_kept(void **state)
+{
+  snprintf(md_row, sizeof(md_row), "%ld %ld %ld %ld", (long)(T0 - 20 * DAY),
+           (long)(T0 - 30 * DAY), 0L, 0L);
+  md_has = 1;
+  md_get_rc = -1;
+  unusable_marks_are_kept_and_never_claim("1698272000 1697408000 0 0");
+}
+
+/** A mark out of range (past what strtol holds, or past the last second
+ * of year 9999) is a row that does not parse. */
+static void an_out_of_range_mark_does_not_parse(void **state)
+{
+  snprintf(md_row, sizeof(md_row), "99999999999999999999 1 0 0");
+  md_has = 1;
+  unusable_marks_are_kept_and_never_claim("99999999999999999999 1 0 0");
+}
+
+static void a_mark_past_year_9999_does_not_parse(void **state)
+{
+  snprintf(md_row, sizeof(md_row), "1 1 0 253402300800");
+  md_has = 1;
+  unusable_marks_are_kept_and_never_claim("1 1 0 253402300800");
+}
+
+/** The last second of year 9999 still parses. */
+static void a_mark_at_year_9999_parses(void **state)
+{
+  snprintf(md_row, sizeof(md_row), "1 1 0 253402300799");
+  md_has = 1;
   stale_marks_load();
-  assert_string_equal(md_row, "0 1700000000 0 0");
-  snprintf(wp_row, sizeof(wp_row), "1 2 3");
-  wp_has = 1;
-  stale_marks_load();
-  assert_string_equal(wp_row, "0 1700000000 0 0");
+  assert_false(stale_marks_store(STALE_STORE_METADATA)->unreadable);
+  assert_int_equal(stale_marks_store(STALE_STORE_METADATA)->m.stale_mark,
+                   (time_t)253402300799LL);
 }
 
 /** linked moves with the minute while a server is linked, and only then. */
@@ -554,7 +634,11 @@ int main(void)
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(a_new_store_gets_a_row, setup),
     cmocka_unit_test_setup(a_stored_row_is_read, setup),
-    cmocka_unit_test_setup(a_row_that_does_not_parse_is_replaced, setup),
+    cmocka_unit_test_setup(a_row_that_does_not_parse_is_kept, setup),
+    cmocka_unit_test_setup(a_row_that_cannot_be_read_is_kept, setup),
+    cmocka_unit_test_setup(an_out_of_range_mark_does_not_parse, setup),
+    cmocka_unit_test_setup(a_mark_past_year_9999_does_not_parse, setup),
+    cmocka_unit_test_setup(a_mark_at_year_9999_parses, setup),
     cmocka_unit_test_setup(the_minute_writes_linked_while_linked, setup),
     cmocka_unit_test_setup(the_last_link_and_shutdown_write_linked, setup),
     cmocka_unit_test_setup(a_closed_store_is_left_alone, setup),

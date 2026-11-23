@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 #include <cmocka.h>
 
@@ -237,6 +238,7 @@ static struct stale_store store_of(time_t linked, time_t created,
 {
   struct stale_store s;
 
+  memset(&s, 0, sizeof(s));
   s.m.linked = linked;
   s.m.created = created;
   s.m.suspect_since = suspect_since;
@@ -278,6 +280,11 @@ static void the_server_claims_when_every_open_store_does(void **state)
   /* ... unless that store is closed. */
   s[1] = store_of(FRESH, OLD, FRESH, 0, 0);
   assert_true(stale_claim(s, 2, NOW, LIMIT));
+  /* An open store whose marks could not be read: no, whatever its marks
+   * in memory say. */
+  s[1] = store_of(FRESH, OLD, NONE, 1, 0);
+  s[1].unreadable = 1;
+  assert_false(stale_claim(s, 2, NOW, LIMIT));
 }
 
 /** Isolation ends (a server link comes up and none was linked): a store

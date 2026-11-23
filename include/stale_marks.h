@@ -50,7 +50,10 @@ enum stale_store_id {
 #define STALE_MARKS_ROW "stale/marks"
 
 /** Read every open store's marks (boot, once the stores are open); a
- * store without a row gets one, created now. */
+ * store without a row gets one, created now.  A row that cannot be read,
+ * or does not parse (four numbers, 0 to STALE_MARK_MAX), is left as it
+ * is: that store is unreadable (struct stale_store), never claims and is
+ * never written until a later start reads it. */
 extern void stale_marks_load(void);
 
 /** The minute heartbeat: while a server is linked directly, every open

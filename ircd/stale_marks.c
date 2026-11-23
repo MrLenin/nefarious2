@@ -35,6 +35,7 @@
 #include "webpush_resync.h"
 #include "webpush_store.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,6 +108,11 @@ static void row_put(enum stale_store_id id, int durable)
   char buf[96];
   int rc = -1;
 
+  /* Marks that could not be read are not known: the row stays as it is
+   * (a later start may read it), never overwritten with what memory
+   * holds. */
+  if (stores[id].unreadable)
+    return;
   ircd_snprintf(0, buf, sizeof(buf), "%ld %ld %ld %ld", (long)m->linked,
                 (long)m->created, (long)m->suspect_since, (long)m->stale_mark);
   switch (id) {
@@ -125,10 +131,11 @@ static void row_put(enum stale_store_id id, int durable)
               store_names[id], buf);
 }
 
-/** Parse a row into @a m.  @return 0, or -1 when it is not four numbers. */
+/** Parse a row into @a m.  @return 0, or -1 when it is not four numbers
+ * from 0 to STALE_MARK_MAX. */
 static int row_parse(const char *s, struct stale_marks *m)
 {
-  long v[4];
+  long long v[4];
   char *end;
   int i;
 
@@ -137,8 +144,10 @@ static int row_parse(const char *s, struct stale_marks *m)
       s++;
     if (*s < '0' || *s > '9')
       return -1;
-    v[i] = strtol(s, &end, 10);
-    if (end == s || v[i] < 0)
+    errno = 0;
+    v[i] = strtoll(s, &end, 10);
+    if (end == s || errno == ERANGE || v[i] < 0 || v[i] > STALE_MARK_MAX
+        || (long long)(time_t)v[i] != v[i])
       return -1;
     s = end;
   }
@@ -171,17 +180,28 @@ void stale_marks_load(void)
     rc = row_get((enum stale_store_id)id, buf, sizeof(buf));
     if (rc > 0 && row_parse(buf, &s->m) == 0)
       continue;
-    if (rc > 0)
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "stale: the %s store's marks do not parse (%s): started anew",
-                store_names[id], buf);
-    else if (rc < 0)
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "stale: the %s store's marks could not be read: started anew",
-                store_names[id]);
+    if (rc == 0) {
+      /* No row: the store is seen for the first time. */
+      memset(&s->m, 0, sizeof(s->m));
+      s->m.created = CurrentTime;   /* first seen now; no linked mark */
+      row_put((enum stale_store_id)id, 1);
+      continue;
+    }
+    /* A row that could not be read, or does not parse, is not the first
+     * start: the store may be suspect, and starting it anew would make
+     * its absence forgotten.  What it is is unknown until a start that
+     * reads it: it never claims, the row is left as it is (row_put()),
+     * and it neither turns suspect nor resyncs. */
     memset(&s->m, 0, sizeof(s->m));
-    s->m.created = CurrentTime;   /* first seen now; no linked mark */
-    row_put((enum stale_store_id)id, 1);
+    s->unreadable = 1;
+    if (rc > 0)
+      log_write(LS_SYSTEM, L_WARNING, 0, "stale: the %s store's marks do not "
+                "parse (%s): not claiming, the row left as it is",
+                store_names[id], buf);
+    else
+      log_write(LS_SYSTEM, L_WARNING, 0, "stale: the %s store's marks could "
+                "not be read: not claiming, the row left as it is",
+                store_names[id]);
   }
 }
 
@@ -196,7 +216,7 @@ static void write_linked(int durable)
   int id;
 
   for (id = 0; id < STALE_STORES; id++) {
-    if (!stores[id].open)
+    if (!stores[id].open || stores[id].unreadable)
       continue;
     stores[id].m.linked = CurrentTime;
     row_put((enum stale_store_id)id, durable);
@@ -213,7 +233,7 @@ void stale_marks_tick(void)
     struct stale_store *s = &stores[id];
     int changed = 0;
 
-    if (!s->open)
+    if (!s->open || s->unreadable)
       continue;
     if (stale_suspect_expire(&s->m, CurrentTime, limit)) {
       changed = 1;
@@ -252,7 +272,8 @@ void stale_marks_link_up(struct Client *cptr)
   for (id = 0; id < STALE_STORES; id++) {
     struct stale_store *s = &stores[id];
 
-    if (!s->open)
+    /* Marks that could not be read: nothing is known to act on. */
+    if (!s->open || s->unreadable)
       continue;
     if (isolated) {
       time_t was = s->m.linked;
@@ -365,6 +386,11 @@ void stale_report(struct Client *to, const struct StatDesc *sd, char *param)
     if (!s->open) {
       send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "S :  %s: closed",
                  store_names[id]);
+      continue;
+    }
+    if (s->unreadable) {
+      send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "S :  %s: marks unreadable "
+                 "(not claiming; the row left as it is)", store_names[id]);
       continue;
     }
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,

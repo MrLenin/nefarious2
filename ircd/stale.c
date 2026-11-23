@@ -106,7 +106,8 @@ int stale_claim(const struct stale_store *stores, int n, time_t now,
     if (!stores[i].open)
       continue;
     open++;
-    if (!stale_store_claims(&stores[i].m, now, limit, stores[i].resyncing))
+    if (stores[i].unreadable
+        || !stale_store_claims(&stores[i].m, now, limit, stores[i].resyncing))
       return 0;
   }
   return open > 0;
