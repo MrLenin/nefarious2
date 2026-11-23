@@ -51,3 +51,104 @@ int stale_absence_forgotten(time_t start, time_t end, time_t now, time_t limit)
     return 0;
   return now - start > limit;
 }
+
+/* ------------------------------------------------------------------ */
+/* The per-store state machine                                         */
+/* ------------------------------------------------------------------ */
+
+/** Suspect at @a now: suspect_since set, and not older than @a limit (a
+ * start ahead of the clock counts as just begun). */
+static int is_suspect(const struct stale_marks *m, time_t now, time_t limit)
+{
+  if (m->suspect_since <= 0)
+    return 0;
+  return m->suspect_since > now || now - m->suspect_since <= limit;
+}
+
+enum stale_state stale_state_of(const struct stale_marks *m, time_t now,
+                                time_t limit)
+{
+  if (m->linked <= 0)
+    return STALE_ST_UNKNOWN;
+  if (is_suspect(m, now, limit))
+    return STALE_ST_SUSPECT;
+  if (stale_decide(m->linked, now, limit, 1))
+    return STALE_ST_STALE;
+  if (m->created <= 0 || m->created > now || now - m->created <= limit)
+    return STALE_ST_YOUNG;
+  return STALE_ST_CURRENT;
+}
+
+const char *stale_state_name(enum stale_state st)
+{
+  switch (st) {
+  case STALE_ST_UNKNOWN: return "unknown";
+  case STALE_ST_YOUNG:   return "young";
+  case STALE_ST_STALE:   return "stale";
+  case STALE_ST_SUSPECT: return "suspect";
+  case STALE_ST_CURRENT: return "current";
+  }
+  return "?";
+}
+
+int stale_store_claims(const struct stale_marks *m, time_t now, time_t limit,
+                       int resyncing)
+{
+  return !resyncing && stale_state_of(m, now, limit) == STALE_ST_CURRENT;
+}
+
+int stale_claim(const struct stale_store *stores, int n, time_t now,
+                time_t limit)
+{
+  int i, open = 0;
+
+  for (i = 0; i < n; i++) {
+    if (!stores[i].open)
+      continue;
+    open++;
+    if (!stale_store_claims(&stores[i].m, now, limit, stores[i].resyncing))
+      return 0;
+  }
+  return open > 0;
+}
+
+int stale_isolation_end(struct stale_marks *m, time_t now, time_t limit)
+{
+  if (m->linked <= 0 || !stale_decide(m->linked, now, limit, 1))
+    return 0;
+  m->suspect_since = now;
+  m->stale_mark = m->linked;
+  return 1;
+}
+
+int stale_suspect_expire(struct stale_marks *m, time_t now, time_t limit)
+{
+  if (m->suspect_since <= 0 || is_suspect(m, now, limit))
+    return 0;
+  m->suspect_since = 0;
+  m->stale_mark = 0;
+  return 1;
+}
+
+int stale_resync_done(struct stale_marks *m)
+{
+  if (m->suspect_since <= 0 && m->stale_mark <= 0)
+    return 0;
+  m->suspect_since = 0;
+  m->stale_mark = 0;
+  return 1;
+}
+
+int stale_should_resync(const struct stale_marks *m, time_t now, time_t limit,
+                        int peer_claims, int resyncing)
+{
+  return peer_claims && !resyncing
+         && stale_state_of(m, now, limit) == STALE_ST_SUSPECT;
+}
+
+int stale_row_pre_absence(uint64_t stamp_ms, time_t stale_mark)
+{
+  if (stale_mark <= 0)
+    return 0;
+  return stamp_ms <= (uint64_t)stale_mark * 1000ULL + 999ULL;
+}

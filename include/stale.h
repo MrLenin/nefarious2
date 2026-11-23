@@ -40,6 +40,10 @@
 #include <time.h>
 #define INCLUDED_time_h
 #endif
+#ifndef INCLUDED_stdint_h
+#include <stdint.h>
+#define INCLUDED_stdint_h
+#endif
 
 /** The limit (STALE_AFTER) as every reader reads it: clamped by
  * stale_limit_clamp().  Defined in ircd_features.c, not here. */
@@ -82,5 +86,82 @@ extern time_t stale_lifetime(time_t configured_ttl, time_t limit);
  * @return 1 when forgotten. */
 extern int stale_absence_forgotten(time_t start, time_t end, time_t now,
                                    time_t limit);
+
+/* ------------------------------------------------------------------ */
+/* The per-store state a link acts on                                  */
+/* ------------------------------------------------------------------ */
+
+/** One store's marks, as persisted with the store (unix seconds; 0 =
+ * none). */
+struct stale_marks {
+  time_t linked;         /**< the last time any server was linked */
+  time_t created;        /**< the first time this code saw the store */
+  time_t suspect_since;  /**< 0, or when it came back stale */
+  time_t stale_mark;     /**< the linked value it had then: a row stamped
+                          *   at or before it is pre-absence */
+};
+
+/** One store as the claim sees it. */
+struct stale_store {
+  struct stale_marks m;
+  int open;              /**< the store is open (its feature on, opened) */
+  int resyncing;         /**< a resync with a current peer is under way */
+};
+
+/** What a store is (stale_state_of()). */
+enum stale_state {
+  STALE_ST_UNKNOWN,      /**< no linked mark: never suspect, never claims */
+  STALE_ST_YOUNG,        /**< not older than the limit: never an authority */
+  STALE_ST_STALE,        /**< linked mark past the limit: not yet relinked */
+  STALE_ST_SUSPECT,      /**< came back stale; suspect for the limit */
+  STALE_ST_CURRENT       /**< may be claimed current */
+};
+
+/** What @a m is at @a now, in this order: unknown (no linked mark),
+ * suspect (suspect_since set and not older than @a limit), stale
+ * (stale_decide() on the linked mark), young (no created mark, or not
+ * older than @a limit), else current. */
+extern enum stale_state stale_state_of(const struct stale_marks *m,
+                                       time_t now, time_t limit);
+
+/** A word for @a st ("unknown", "young", "stale", "suspect", "current"). */
+extern const char *stale_state_name(enum stale_state st);
+
+/** May @a m be claimed current: current (stale_state_of()) and not
+ * @a resyncing? */
+extern int stale_store_claims(const struct stale_marks *m, time_t now,
+                              time_t limit, int resyncing);
+
+/** Does this server claim its stores current (the C flag of its SERVER
+ * line)?  At least one of the @a n stores is open, and every open one
+ * claims (stale_store_claims()); a store that is not open is ignored. */
+extern int stale_claim(const struct stale_store *stores, int n, time_t now,
+                       time_t limit);
+
+/** Isolation ends: a server link comes up and no server was linked before
+ * it.  A store whose linked mark is stale (stale_decide()) becomes suspect
+ * from @a now, its boundary (stale_mark) the linked mark it had; an
+ * earlier suspect state is replaced.  Leaves linked alone (the caller
+ * records the link).
+ * @return 1 when @a m changed. */
+extern int stale_isolation_end(struct stale_marks *m, time_t now, time_t limit);
+
+/** Suspect for longer than @a limit: suspect ends, the data is kept.
+ * @return 1 when @a m changed. */
+extern int stale_suspect_expire(struct stale_marks *m, time_t now, time_t limit);
+
+/** A resync with a current peer completed: suspect ends.
+ * @return 1 when @a m changed. */
+extern int stale_resync_done(struct stale_marks *m);
+
+/** Should a resync start with a direct peer: @a m is suspect, the peer
+ * claimed current (@a peer_claims), and none is under way (@a resyncing)? */
+extern int stale_should_resync(const struct stale_marks *m, time_t now,
+                               time_t limit, int peer_claims, int resyncing);
+
+/** Is a row stamped @a stamp_ms (epoch ms; 0 = unstamped) pre-absence for
+ * the boundary @a stale_mark (unix seconds; 0 = none: nothing is)?  At or
+ * before the boundary's whole second. */
+extern int stale_row_pre_absence(uint64_t stamp_ms, time_t stale_mark);
 
 #endif /* INCLUDED_stale_h */

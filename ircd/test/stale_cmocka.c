@@ -12,7 +12,12 @@
  *  - stale_lifetime(): how long a deletion record is kept -- never less
  *    than the limit, and "forever" (0) stays forever;
  *  - stale_absence_forgotten(): an absent server not back within the
- *    limit is forgotten; one that came back is left to its own rule.
+ *    limit is forgotten; one that came back is left to its own rule;
+ *  - the per-store state machine a link acts on (struct stale_marks):
+ *    what each store is (unknown, young, stale, suspect, current),
+ *    whether this server claims its stores current (the C flag), when a
+ *    store becomes suspect, stops being one, and when it resyncs.  The
+ *    truth table is the_state_table below.
  */
 #include <setjmp.h>
 #include <stdarg.h>
@@ -149,6 +154,280 @@ static void nothing_or_the_future_is_not_forgotten(void **state)
   assert_false(stale_absence_forgotten(NOW + 10 * DAY, 0, NOW, LIMIT));
 }
 
+/* ------------------------------------------------------------------ */
+/* The per-store state machine                                         */
+/* ------------------------------------------------------------------ */
+
+#define NONE   ((time_t)0)
+#define FRESH  (NOW - 60)              /* within the limit */
+#define EDGE   (NOW - LIMIT)           /* exactly the limit: still within */
+#define OLD    (NOW - LIMIT - 1)       /* past the limit */
+#define AHEAD  (NOW + STALE_FUTURE_SKEW + 1)
+
+struct state_row {
+  const char *what;
+  time_t linked, created, suspect_since, stale_mark;
+  int resyncing;
+  enum stale_state state;     /**< stale_state_of() */
+  int claims;                 /**< stale_store_claims() */
+};
+
+/** The truth table: what a store is, and whether it may be claimed current
+ * (send C).  A store claims only when it has a recent linked mark, is
+ * older than the limit, is not suspect and is not resyncing. */
+static const struct state_row state_table[] = {
+  /* what                              linked created suspect mark resync  state             claims */
+  { "no linked mark, old store",        NONE,  OLD,    NONE,  0,   0, STALE_ST_UNKNOWN,  0 },
+  { "no marks at all",                  NONE,  NONE,   NONE,  0,   0, STALE_ST_UNKNOWN,  0 },
+  { "no linked mark, suspect row",      NONE,  OLD,    FRESH, OLD, 0, STALE_ST_UNKNOWN,  0 },
+  { "current",                          FRESH, OLD,    NONE,  0,   0, STALE_ST_CURRENT,  1 },
+  { "current, linked at the edge",      EDGE,  OLD,    NONE,  0,   0, STALE_ST_CURRENT,  1 },
+  { "current but resyncing",            FRESH, OLD,    NONE,  0,   1, STALE_ST_CURRENT,  0 },
+  { "young: created a minute ago",      FRESH, FRESH,  NONE,  0,   0, STALE_ST_YOUNG,    0 },
+  { "young: created exactly the limit", FRESH, EDGE,   NONE,  0,   0, STALE_ST_YOUNG,    0 },
+  { "young: no created mark",           FRESH, NONE,   NONE,  0,   0, STALE_ST_YOUNG,    0 },
+  { "stale: linked past the limit",     OLD,   OLD,    NONE,  0,   0, STALE_ST_STALE,    0 },
+  { "stale: linked mark from the future", AHEAD, OLD,  NONE,  0,   0, STALE_ST_STALE,    0 },
+  { "stale and young",                  OLD,   FRESH,  NONE,  0,   0, STALE_ST_STALE,    0 },
+  { "suspect a minute",                 FRESH, OLD,    FRESH, OLD, 0, STALE_ST_SUSPECT,  0 },
+  { "suspect exactly the limit",        FRESH, OLD,    EDGE,  OLD, 0, STALE_ST_SUSPECT,  0 },
+  { "suspect past the limit: current",  FRESH, OLD,    OLD,   OLD, 0, STALE_ST_CURRENT,  1 },
+  { "suspect and resyncing",            FRESH, OLD,    FRESH, OLD, 1, STALE_ST_SUSPECT,  0 },
+  { "suspect and stale again",          OLD,   OLD,    FRESH, OLD, 0, STALE_ST_SUSPECT,  0 },
+  { "suspect over, still young",        FRESH, FRESH,  OLD,   OLD, 0, STALE_ST_YOUNG,    0 },
+};
+
+static void marks_of(const struct state_row *r, struct stale_marks *m)
+{
+  m->linked = r->linked;
+  m->created = r->created;
+  m->suspect_since = r->suspect_since;
+  m->stale_mark = r->stale_mark;
+}
+
+static void the_state_table(void **state)
+{
+  size_t i;
+
+  for (i = 0; i < sizeof(state_table) / sizeof(state_table[0]); i++) {
+    const struct state_row *r = &state_table[i];
+    struct stale_marks m;
+
+    marks_of(r, &m);
+    if (stale_state_of(&m, NOW, LIMIT) != r->state
+        || stale_store_claims(&m, NOW, LIMIT, r->resyncing) != r->claims)
+      fail_msg("%s: state %s claims %d, wanted %s claims %d", r->what,
+               stale_state_name(stale_state_of(&m, NOW, LIMIT)),
+               stale_store_claims(&m, NOW, LIMIT, r->resyncing),
+               stale_state_name(r->state), r->claims);
+  }
+}
+
+static void the_states_have_names(void **state)
+{
+  assert_string_equal(stale_state_name(STALE_ST_UNKNOWN), "unknown");
+  assert_string_equal(stale_state_name(STALE_ST_YOUNG), "young");
+  assert_string_equal(stale_state_name(STALE_ST_STALE), "stale");
+  assert_string_equal(stale_state_name(STALE_ST_SUSPECT), "suspect");
+  assert_string_equal(stale_state_name(STALE_ST_CURRENT), "current");
+}
+
+static struct stale_store store_of(time_t linked, time_t created,
+                                   time_t suspect_since, int open, int resyncing)
+{
+  struct stale_store s;
+
+  s.m.linked = linked;
+  s.m.created = created;
+  s.m.suspect_since = suspect_since;
+  s.m.stale_mark = suspect_since ? OLD : 0;
+  s.open = open;
+  s.resyncing = resyncing;
+  return s;
+}
+
+/** The server's claim: at least one open store, and every open store
+ * claims.  A store that is not open (its feature off, or it failed to
+ * open) is ignored. */
+static void the_server_claims_when_every_open_store_does(void **state)
+{
+  struct stale_store s[2];
+
+  /* No open store: nothing to vouch for. */
+  s[0] = store_of(FRESH, OLD, NONE, 0, 0);
+  s[1] = store_of(FRESH, OLD, NONE, 0, 0);
+  assert_false(stale_claim(s, 2, NOW, LIMIT));
+  assert_false(stale_claim(s, 0, NOW, LIMIT));
+  /* One open and current, the other closed: claims. */
+  s[0].open = 1;
+  assert_true(stale_claim(s, 2, NOW, LIMIT));
+  /* Both open and current. */
+  s[1].open = 1;
+  assert_true(stale_claim(s, 2, NOW, LIMIT));
+  /* One open store young, suspect, stale, unknown or resyncing: no. */
+  s[1] = store_of(FRESH, FRESH, NONE, 1, 0);
+  assert_false(stale_claim(s, 2, NOW, LIMIT));
+  s[1] = store_of(FRESH, OLD, FRESH, 1, 0);
+  assert_false(stale_claim(s, 2, NOW, LIMIT));
+  s[1] = store_of(OLD, OLD, NONE, 1, 0);
+  assert_false(stale_claim(s, 2, NOW, LIMIT));
+  s[1] = store_of(NONE, OLD, NONE, 1, 0);
+  assert_false(stale_claim(s, 2, NOW, LIMIT));
+  s[1] = store_of(FRESH, OLD, NONE, 1, 1);
+  assert_false(stale_claim(s, 2, NOW, LIMIT));
+  /* ... unless that store is closed. */
+  s[1] = store_of(FRESH, OLD, FRESH, 0, 0);
+  assert_true(stale_claim(s, 2, NOW, LIMIT));
+}
+
+/** Isolation ends (a server link comes up and none was linked): a store
+ * whose linked mark is stale becomes suspect from now, its boundary the
+ * linked mark it had; any other store is left as it is. */
+static void isolation_ends_a_stale_store_becomes_suspect(void **state)
+{
+  struct stale_marks m = { OLD, OLD, 0, 0 };
+
+  assert_true(stale_isolation_end(&m, NOW, LIMIT));
+  assert_int_equal(m.suspect_since, NOW);
+  assert_int_equal(m.stale_mark, OLD);
+  assert_int_equal(m.linked, OLD);        /* the caller writes it */
+  assert_int_equal(m.created, OLD);
+
+  /* Within the limit (the edge included): nothing. */
+  m = (struct stale_marks){ EDGE, OLD, 0, 0 };
+  assert_false(stale_isolation_end(&m, NOW, LIMIT));
+  assert_int_equal(m.suspect_since, 0);
+  assert_int_equal(m.stale_mark, 0);
+
+  /* No mark: unknown, never suspect. */
+  m = (struct stale_marks){ NONE, OLD, 0, 0 };
+  assert_false(stale_isolation_end(&m, NOW, LIMIT));
+  assert_int_equal(m.suspect_since, 0);
+
+  /* A mark from the future beyond the skew: suspect. */
+  m = (struct stale_marks){ AHEAD, OLD, 0, 0 };
+  assert_true(stale_isolation_end(&m, NOW, LIMIT));
+  assert_int_equal(m.stale_mark, AHEAD);
+
+  /* Young or not, a stale store is suspect (being young only stops a
+   * claim). */
+  m = (struct stale_marks){ OLD, FRESH, 0, 0 };
+  assert_true(stale_isolation_end(&m, NOW, LIMIT));
+}
+
+/** A suspect store gone stale again (split past the limit a second time)
+ * takes the later boundary: what it wrote while suspect is pre-absence
+ * too now. */
+static void a_second_absence_moves_the_boundary(void **state)
+{
+  struct stale_marks m = { NOW - 30 * DAY, OLD, NOW - 40 * DAY, NOW - 50 * DAY };
+
+  assert_true(stale_isolation_end(&m, NOW, LIMIT));
+  assert_int_equal(m.suspect_since, NOW);
+  assert_int_equal(m.stale_mark, NOW - 30 * DAY);
+}
+
+/** Suspect ends once it has lasted longer than the limit (the store keeps
+ * its data and is current from then), or when a resync completes. */
+static void suspect_ends_after_the_limit_or_a_resync(void **state)
+{
+  struct stale_marks m = { FRESH, OLD, EDGE, OLD };
+
+  assert_false(stale_suspect_expire(&m, NOW, LIMIT));
+  assert_int_equal(m.suspect_since, EDGE);
+  m.suspect_since = OLD;
+  assert_true(stale_suspect_expire(&m, NOW, LIMIT));
+  assert_int_equal(m.suspect_since, 0);
+  assert_int_equal(m.stale_mark, 0);
+  assert_false(stale_suspect_expire(&m, NOW, LIMIT));   /* not suspect */
+
+  /* A suspect start ahead of the clock (it went back) does not end it. */
+  m = (struct stale_marks){ FRESH, OLD, NOW + DAY, OLD };
+  assert_false(stale_suspect_expire(&m, NOW, LIMIT));
+
+  m = (struct stale_marks){ FRESH, OLD, FRESH, OLD };
+  assert_true(stale_resync_done(&m));
+  assert_int_equal(m.suspect_since, 0);
+  assert_int_equal(m.stale_mark, 0);
+  assert_false(stale_resync_done(&m));
+}
+
+/** A suspect store resyncs with a direct peer that claimed C, once at a
+ * time; nothing else resyncs. */
+static void a_suspect_store_resyncs_with_a_current_peer(void **state)
+{
+  struct stale_marks m = { FRESH, OLD, FRESH, OLD };
+
+  assert_true(stale_should_resync(&m, NOW, LIMIT, 1, 0));
+  assert_false(stale_should_resync(&m, NOW, LIMIT, 0, 0));  /* no C */
+  assert_false(stale_should_resync(&m, NOW, LIMIT, 1, 1));  /* already */
+  m.suspect_since = OLD;                                    /* expired */
+  assert_false(stale_should_resync(&m, NOW, LIMIT, 1, 0));
+  m = (struct stale_marks){ FRESH, OLD, NONE, 0 };          /* current */
+  assert_false(stale_should_resync(&m, NOW, LIMIT, 1, 0));
+  m = (struct stale_marks){ NONE, NONE, NONE, 0 };          /* unknown */
+  assert_false(stale_should_resync(&m, NOW, LIMIT, 1, 0));
+}
+
+/** Two servers both out past the limit link to each other: each computes
+ * its letter before its own isolation ends, so neither claims, both turn
+ * suspect, and neither resyncs with the other -- whichever links first. */
+static void two_stale_servers_neither_claims(void **state)
+{
+  struct stale_store a = store_of(OLD, OLD, NONE, 1, 0);
+  struct stale_store b = store_of(NOW - 20 * DAY, OLD, NONE, 1, 0);
+  int a_sends_c, b_sends_c;
+
+  a_sends_c = stale_claim(&a, 1, NOW, LIMIT);
+  b_sends_c = stale_claim(&b, 1, NOW, LIMIT);
+  assert_false(a_sends_c);
+  assert_false(b_sends_c);
+  assert_true(stale_isolation_end(&a.m, NOW, LIMIT));
+  assert_true(stale_isolation_end(&b.m, NOW, LIMIT));
+  a.m.linked = b.m.linked = NOW;          /* linked from now on */
+  assert_false(stale_should_resync(&a.m, NOW, LIMIT, b_sends_c, 0));
+  assert_false(stale_should_resync(&b.m, NOW, LIMIT, a_sends_c, 0));
+  assert_false(stale_claim(&a, 1, NOW, LIMIT));
+  assert_false(stale_claim(&b, 1, NOW, LIMIT));
+  /* After the limit back, both are current again, data kept. */
+  assert_true(stale_suspect_expire(&a.m, NOW + LIMIT + 1, LIMIT));
+  a.m.linked = NOW + LIMIT + 1;
+  assert_true(stale_claim(&a, 1, NOW + LIMIT + 1, LIMIT));
+}
+
+/** A brand-new store is never an authority: no linked mark (unknown), then
+ * young until it is older than the limit. */
+static void a_new_store_is_not_an_authority(void **state)
+{
+  struct stale_store s = store_of(NONE, NOW, NONE, 1, 0);
+
+  assert_false(stale_claim(&s, 1, NOW, LIMIT));
+  assert_false(stale_isolation_end(&s.m, NOW, LIMIT));
+  s.m.linked = NOW + 60;
+  assert_false(stale_claim(&s, 1, NOW + 60, LIMIT));
+  s.m.linked = NOW + LIMIT;
+  assert_false(stale_claim(&s, 1, NOW + LIMIT, LIMIT));
+  s.m.linked = NOW + LIMIT + 1;
+  assert_true(stale_claim(&s, 1, NOW + LIMIT + 1, LIMIT));
+}
+
+/** A row is pre-absence when stamped (ms) at or before the boundary's whole
+ * second; an unstamped row (0) is. */
+static void a_row_at_or_before_the_boundary_is_pre_absence(void **state)
+{
+  const time_t mark = NOW - 20 * DAY;
+
+  assert_true(stale_row_pre_absence(0, mark));
+  assert_true(stale_row_pre_absence((uint64_t)mark * 1000 - 1, mark));
+  assert_true(stale_row_pre_absence((uint64_t)mark * 1000, mark));
+  assert_true(stale_row_pre_absence((uint64_t)mark * 1000 + 999, mark));
+  assert_false(stale_row_pre_absence((uint64_t)mark * 1000 + 1000, mark));
+  assert_false(stale_row_pre_absence((uint64_t)NOW * 1000, mark));
+  /* No boundary (not suspect): nothing is pre-absence. */
+  assert_false(stale_row_pre_absence(0, 0));
+  assert_false(stale_row_pre_absence(1000, 0));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -163,6 +442,16 @@ int main(void)
     cmocka_unit_test(an_open_absence_past_the_limit_is_forgotten),
     cmocka_unit_test(a_closed_absence_is_not_this_rule),
     cmocka_unit_test(nothing_or_the_future_is_not_forgotten),
+    cmocka_unit_test(the_state_table),
+    cmocka_unit_test(the_states_have_names),
+    cmocka_unit_test(the_server_claims_when_every_open_store_does),
+    cmocka_unit_test(isolation_ends_a_stale_store_becomes_suspect),
+    cmocka_unit_test(a_second_absence_moves_the_boundary),
+    cmocka_unit_test(suspect_ends_after_the_limit_or_a_resync),
+    cmocka_unit_test(a_suspect_store_resyncs_with_a_current_peer),
+    cmocka_unit_test(two_stale_servers_neither_claims),
+    cmocka_unit_test(a_new_store_is_not_an_authority),
+    cmocka_unit_test(a_row_at_or_before_the_boundary_is_pre_absence),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
