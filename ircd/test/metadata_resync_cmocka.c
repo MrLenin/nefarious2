@@ -364,12 +364,22 @@ static int teardown(void **state)
 
 /** The peer answers request @a seq: each "account key" pair in @a rows
  * (NULL-terminated) is a row of the answer, then "MD . seq". */
+/** One more line arrived on the peer's link (server_dopacket() counts
+ * each before it is parsed). */
+static void peer_line(void)
+{
+  ++cli_receiveM(&peer);
+}
+
 static void answer(unsigned long seq, const char *const *rows)
 {
   int i;
 
-  for (i = 0; rows && rows[i]; i += 2)
-    mdsync_resync_note_row(&peer, rows[i], rows[i + 1], MDSYNC_ROW_TAKEN);
+  for (i = 0; rows && rows[i]; i += 2) {
+    peer_line();
+    mdsync_resync_note_row(&peer, &peer, rows[i], rows[i + 1], MDSYNC_ROW_TAKEN);
+  }
+  peer_line();
   mdsync_on_pull_end(&peer, seq);
 }
 
@@ -397,6 +407,7 @@ static void wire_row(struct Client *origin, const char *account, uint64_t ms,
   parv[6] = NULL;
   if (value)
     parc = 6;
+  peer_line();
   ms_metadata(&peer, origin, parc, parv);
 }
 
@@ -411,6 +422,7 @@ static void wire_end(unsigned long seq)
   parv[1] = (char *)".";
   parv[2] = seqtext;
   parv[3] = NULL;
+  peer_line();
   ms_metadata(&peer, &peer, 3, parv);
 }
 
@@ -568,8 +580,10 @@ static void a_cut_answer_keeps_the_account(void **state)
   seq = last_request(&peer, accounts, sizeof(accounts));
   for (i = 0; i < MDSYNC_RESYNC_KEYS; i++) {
     snprintf(key, sizeof(key), "k%03d", i);
-    mdsync_resync_note_row(&peer, "ann", key, MDSYNC_ROW_TAKEN);
+    peer_line();
+    mdsync_resync_note_row(&peer, &peer, "ann", key, MDSYNC_ROW_TAKEN);
   }
+  peer_line();
   mdsync_on_pull_end(&peer, seq);
   assert_true(has("ann", "mine"));
   assert_int_equal(outcome, STALE_RESYNC_DONE);
@@ -643,6 +657,7 @@ static void the_sweep_goes_a_batch_at_a_time(void **state)
   for (i = 0; accounts[i]; i++)
     commas += accounts[i] == ',';
   assert_int_equal(commas, MDSYNC_RESYNC_BATCH - 1);
+  peer_line();
   mdsync_on_pull_end(&peer, seq + 7);            /* stray */
   assert_int_equal(requests_to(&peer), 1);
   answer(seq, rows);
@@ -666,9 +681,9 @@ static void stray_rows_are_not_counted(void **state)
   static const char *const rows[] = { "zed", "a", NULL };
 
   row("ann", "a", "1", PRE);
-  mdsync_resync_note_row(&peer, "ann", "a", MDSYNC_ROW_TAKEN);      /* no resync yet */
+  mdsync_resync_note_row(&peer, &peer, "ann", "a", MDSYNC_ROW_TAKEN);      /* no resync yet */
   assert_int_equal(mdsync_resync_begin(&peer), 0);
-  mdsync_resync_note_row(&peer, "ann", "a", MDSYNC_ROW_TAKEN);      /* no batch out yet */
+  mdsync_resync_note_row(&peer, &peer, "ann", "a", MDSYNC_ROW_TAKEN);      /* no batch out yet */
   mdsync_link_eob(&peer);
   seq = last_request(&peer, accounts, sizeof(accounts));
   answer(seq, rows);
@@ -741,6 +756,92 @@ static void a_refused_answer_row_keeps_the_account_whole(void **state)
   assert_int_equal(outcome, STALE_RESYNC_DONE);
 }
 
+/** A server behind the peer: rows it wrote reach us relayed by the peer,
+ * under its own numeric. */
+static struct Client behind;
+static struct Server behind_serv;
+
+static void server_behind_peer(void)
+{
+  memset(&behind, 0, sizeof(behind));
+  memset(&behind_serv, 0, sizeof(behind_serv));
+  behind.cli_serv = &behind_serv;
+  behind.cli_connect = &peer_con;
+  behind_serv.up = &peer;
+  snprintf(behind.cli_name, sizeof(behind.cli_name), "leaf.example");
+  cli_status(&behind) = STAT_SERVER;
+  SetIRCv3Aware(&behind);
+}
+
+/** A row the peer relays while the batch is out (another server's row,
+ * or one the peer refused to store and passed on) is not the peer's
+ * answer: an account the answer itself held nothing for keeps its rows. */
+static void a_relayed_row_is_not_an_answer_row(void **state)
+{
+  char accounts[400];
+  unsigned long seq;
+
+  server_behind_peer();
+  row("ann", "a", "1", PRE);
+  row("ann", "b", "2", PRE);
+  row("bob", "k", "3", PRE);
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+  mdsync_link_eob(&peer);
+  seq = last_request(&peer, accounts, sizeof(accounts));
+  assert_string_equal(accounts, "ann,bob");
+
+  wire_row(&behind, "bob", POST, "z", "*", "v");   /* relayed, just before */
+  wire_row(&peer, "ann", PRE, "a", "*", "1");       /* the answer */
+  wire_end(seq);
+  assert_true(has("bob", "k"));
+  assert_false(has("ann", "b"));
+  assert_int_equal(outcome, STALE_RESYNC_DONE);
+}
+
+/** The answer is written whole the moment the request is read: its rows
+ * are the peer's own lines that come straight before its "MD .".  A row
+ * of the peer's own with any other line after it, before the answer, is
+ * not one of them. */
+static void only_the_lines_straight_before_the_end_are_the_answer(void **state)
+{
+  char accounts[400];
+  unsigned long seq;
+
+  row("ann", "a", "1", PRE);
+  row("ann", "b", "2", PRE);
+  row("bob", "k", "3", PRE);
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+  mdsync_link_eob(&peer);
+  seq = last_request(&peer, accounts, sizeof(accounts));
+
+  wire_row(&peer, "bob", POST, "z", "*", "v");      /* the peer's own ... */
+  peer_line();                                      /* ... then something else */
+  wire_row(&peer, "ann", PRE, "a", "*", "1");
+  wire_end(seq);
+  assert_true(has("bob", "k"));
+  assert_false(has("ann", "b"));
+}
+
+/** Lines that break an answer: with the answer empty, a row of the peer's
+ * own earlier in the batch makes no account held. */
+static void an_empty_answer_after_other_lines_holds_nothing(void **state)
+{
+  char accounts[400];
+  unsigned long seq;
+
+  row("ann", "a", "1", PRE);
+  row("ann", "b", "2", PRE);
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+  mdsync_link_eob(&peer);
+  seq = last_request(&peer, accounts, sizeof(accounts));
+  wire_row(&peer, "ann", POST, "z", "*", "v");
+  peer_line();
+  wire_end(seq);
+  assert_true(has("ann", "a"));
+  assert_true(has("ann", "b"));
+  assert_int_equal(outcome, STALE_RESYNC_NOTHING);
+}
+
 /* ------------------------------------------------------------------ */
 /* Exact membership: a delete never rests on a hash                    */
 /* ------------------------------------------------------------------ */
@@ -810,6 +911,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(stray_rows_are_not_counted, setup, teardown),
     cmocka_unit_test_setup_teardown(a_link_lost_mid_sweep_aborts, setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_answer_row_keeps_the_account_whole, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_relayed_row_is_not_an_answer_row, setup, teardown),
+    cmocka_unit_test_setup_teardown(only_the_lines_straight_before_the_end_are_the_answer, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_empty_answer_after_other_lines_holds_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(colliding_key_names_are_told_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(keys_in_one_bucket_are_told_apart, setup, teardown),
   };
@@ -834,7 +938,7 @@ const char *batch_current_id(struct Client *cli) { never("batch_current_id"); }
 struct BouncerSession *bounce_get_session(struct Client *cptr) { never("bounce_get_session"); }
 int bounce_umode_flag_synced(int flag) { never("bounce_umode_flag_synced"); }
 struct HLC hlc_global_event(void) { never("hlc_global_event"); }
-int hlc_global_receive(const struct HLC *remote, uint64_t max_forward_ms, uint64_t *ahead_ms) { never("hlc_global_receive"); }
+int hlc_global_receive(const struct HLC *remote, uint64_t max_forward_ms, uint64_t *ahead_ms) { (void)remote; (void)max_forward_ms; (void)ahead_ms; return 0; }
 uint64_t hlc_max_forward_ms(void) { return 60000; }
 uint64_t hlc_wall_clock_ms(void) { return (uint64_t)CurrentTime * 1000; }
 void send_batch_end(struct Client *to) { never("send_batch_end"); }

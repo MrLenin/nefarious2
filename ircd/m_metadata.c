@@ -2118,7 +2118,8 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   enum mdsync_row_fate fate = MDSYNC_ROW_REFUSED;
 
   ms_metadata_stamped_row(cptr, sptr, parc, parv, target, &fate);
-  mdsync_resync_note_row(cptr, target + 1, parc >= 4 ? parv[3] : NULL, fate);
+  mdsync_resync_note_row(cptr, sptr, target + 1, parc >= 4 ? parv[3] : NULL,
+                         fate);
   return 0;
 }
 

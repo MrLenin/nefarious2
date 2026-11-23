@@ -117,6 +117,15 @@ struct MdSyncLink {
   unsigned int resync_replaced;    /**< rows removed */
   unsigned int resync_kept;        /**< accounts kept whole (answer maybe cut) */
   int resync_n;                    /**< accounts in the outstanding batch */
+  /** The answer to the outstanding batch is the run of this link's own
+   * rows (sent under its numeric) for the batch's accounts that comes
+   * straight before its "MD .": the peer writes the answer whole, in one
+   * go, as it reads the request.  A row that is not in that run (a
+   * relay, or the peer's own row with any other line after it) is not
+   * the answer: what was noted before a gap is dropped. */
+  int resync_run;                  /**< rows of a run noted so far */
+  unsigned int resync_run_last;    /**< the link's line count (receiveM)
+                                    *   at the run's last row */
   struct MdSyncResyncAccount *resync_batch; /**< MDSYNC_RESYNC_BATCH of them */
   /** What the answer to the outstanding batch held: "<account>\0<key>",
    * both folded, compared byte for byte (a delete never rests on a hash). */
@@ -323,14 +332,18 @@ extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
  *   IRCv3-aware, no store). */
 extern int mdsync_resync_begin(struct Client *link);
 
-/** A stamped account row line arrived from @a link, and the receiver
- * made @a fate of it (ms_metadata's "=account" receiver, for every such
- * line, whatever became of it).  When @a account is in the link's
- * outstanding resync batch: a taken row's @a key is held by the peer; a
- * refused one keeps the account whole (its answer is not known whole
- * here); a piece counts for nothing yet.  @a key may be NULL (a line too
- * short to name one: refused). */
-extern void mdsync_resync_note_row(struct Client *link, const char *account,
-                                   const char *key, enum mdsync_row_fate fate);
+/** A stamped account row line arrived from @a link, from @a origin (the
+ * line's source), and the receiver made @a fate of it (ms_metadata's
+ * "=account" receiver, for every such line, whatever became of it).  It
+ * is a line of the answer to the link's outstanding resync batch only
+ * when @a origin is the link itself, @a account is in the batch, and it
+ * is in the run of such lines straight before the link's "MD ."
+ * (MdSyncLink.resync_run).  Then: a taken row's @a key is held by the
+ * peer; a refused one keeps the account whole (its answer is not known
+ * whole here); a piece counts for nothing yet.  @a key may be NULL (a
+ * line too short to name one: refused). */
+extern void mdsync_resync_note_row(struct Client *link, struct Client *origin,
+                                   const char *account, const char *key,
+                                   enum mdsync_row_fate fate);
 
 #endif /* INCLUDED_metadata_sync_h */

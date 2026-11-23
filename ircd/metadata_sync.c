@@ -1312,6 +1312,7 @@ void mdsync_link_eob(struct Client *link)
 }
 
 static void mdsync_resync_apply(struct Client *link, struct MdSyncLink *st);
+static void mdsync_resync_run_reset(struct MdSyncLink *st);
 
 void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 {
@@ -1337,8 +1338,14 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
   }
 
   st->eob_outstanding_seq = 0;
-  if (st->resync && st->resync_n > 0)
+  if (st->resync && st->resync_n > 0) {
+    /* The answer is the run of rows straight before this line; none (or
+     * a run with another line after it): the answer held nothing. */
+    if (!st->resync_run || !cli_connect(link)
+        || cli_receiveM(link) != st->resync_run_last + 1)
+      mdsync_resync_run_reset(st);
     mdsync_resync_apply(link, st);
+  }
   mdsync_eob_send_next(link, st);
 }
 
@@ -1447,6 +1454,7 @@ static void mdsync_resync_next(struct Client *link, struct MdSyncLink *st)
     batch[i] = ra->account;
   }
   st->resync_n = n;
+  st->resync_run = 0;
   ircd_strncpy(st->resync_after, names[n - 1], sizeof(st->resync_after));
   st->resync_accounts += (unsigned int)n;
 
@@ -1458,17 +1466,39 @@ static void mdsync_resync_next(struct Client *link, struct MdSyncLink *st)
   mdsync_resync_report(link, st);
 }
 
-void mdsync_resync_note_row(struct Client *link, const char *account,
-                            const char *key, enum mdsync_row_fate fate)
+/** Drop what was noted of the outstanding batch's answer: the rows noted
+ * so far were not the answer's (a line that is not one came after them). */
+static void mdsync_resync_run_reset(struct MdSyncLink *st)
+{
+  int i;
+
+  strset_free(&st->resync_keys);
+  for (i = 0; i < st->resync_n; i++) {
+    st->resync_batch[i].rows = 0;
+    st->resync_batch[i].keep = 0;
+  }
+  st->resync_run = 0;
+}
+
+void mdsync_resync_note_row(struct Client *link, struct Client *origin,
+                            const char *account, const char *key,
+                            enum mdsync_row_fate fate)
 {
   struct MdSyncLink *st;
   char folded[ACCOUNTLEN + 1];
+  unsigned int line;
   int i;
 
-  if (!link || !cli_serv(link) || !account)
+  if (!link || !cli_serv(link) || !cli_connect(link) || !account)
     return;
   st = cli_serv(link)->mdsync;
   if (!st || !st->resync || st->resync_n <= 0)
+    return;
+  /* Only the peer's own line can be its answer (a pull answer goes out
+   * under the answering server's numeric; a relayed row keeps its
+   * writer's).  Anything else is just a line, and the gap it leaves
+   * ends a run. */
+  if (origin != link)
     return;
   if (!account[0] || strlen(account) > ACCOUNTLEN)
     return;   /* not an account name: none of the batch */
@@ -1481,6 +1511,13 @@ void mdsync_resync_note_row(struct Client *link, const char *account,
 
     if (strcmp(ra->account, folded))
       continue;
+    /* Another line came between this row and the run noted so far: that
+     * run was not the answer. */
+    line = cli_receiveM(link);
+    if (st->resync_run && line != st->resync_run_last + 1)
+      mdsync_resync_run_reset(st);
+    st->resync_run = 1;
+    st->resync_run_last = line;
     switch (fate) {
     case MDSYNC_ROW_PIECE:
       break;   /* the row is not whole yet */
