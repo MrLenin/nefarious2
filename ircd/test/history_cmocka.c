@@ -318,6 +318,38 @@ static void test_rdx_row_decide(void **state)
   assert_int_equal(RDX_ROW_RETRY, rdx_row_decide(-1, 1));
 }
 
+/* ========== how long a redaction record is kept: rdx_lifetime_s ========== */
+
+/* CHATHISTORY_REDACT_RETENTION (days; 0 = automatic), CHATHISTORY_RETENTION
+ * (days; 0 or less = unlimited) and STALE_AFTER (seconds) -> seconds,
+ * 0 = for ever. */
+static void test_rdx_lifetime_truth_table(void **state)
+{
+  const uint64_t day = 86400, stale = 14 * 86400;
+  (void)state;
+
+  /* Automatic: as long as messages are kept, never less than the limit. */
+  assert_int_equal(14 * day, rdx_lifetime_s(0, 7, stale));
+  assert_int_equal(14 * day, rdx_lifetime_s(0, 14, stale));
+  assert_int_equal(30 * day, rdx_lifetime_s(0, 30, stale));
+  assert_int_equal(7 * day, rdx_lifetime_s(0, 7, 60));
+  /* ... and for ever when messages are. */
+  assert_int_equal(0, rdx_lifetime_s(0, 0, stale));
+  assert_int_equal(0, rdx_lifetime_s(0, -1, stale));
+  /* A negative setting reads as automatic. */
+  assert_int_equal(14 * day, rdx_lifetime_s(-5, 7, stale));
+  assert_int_equal(0, rdx_lifetime_s(-5, 0, stale));
+
+  /* A positive setting: that many days, never less than the limit... */
+  assert_int_equal(30 * day, rdx_lifetime_s(30, 7, stale));
+  assert_int_equal(14 * day, rdx_lifetime_s(3, 7, stale));
+  assert_int_equal(14 * day, rdx_lifetime_s(14, 7, stale));
+  /* ... whatever the message retention, unlimited included. */
+  assert_int_equal(30 * day, rdx_lifetime_s(30, 0, stale));
+  assert_int_equal(1 * day, rdx_lifetime_s(1, 7, 60));
+  assert_int_equal(3650 * day, rdx_lifetime_s(3650, 7, stale));
+}
+
 static void test_rdx_wm_cut_keeps(void **state)
 {
   uint64_t wm = 7;
@@ -1747,6 +1779,7 @@ int main(void)
     cmocka_unit_test(test_ch_ad_letters),
     cmocka_unit_test(test_ri_link_kind),
     cmocka_unit_test(test_rdx_row_decide),
+    cmocka_unit_test(test_rdx_lifetime_truth_table),
     cmocka_unit_test(test_rdx_wm_cut_keeps),
     cmocka_unit_test(test_rdx_wm_truncated_continues),
     cmocka_unit_test(test_rdx_wm_round_cap_keeps_last),

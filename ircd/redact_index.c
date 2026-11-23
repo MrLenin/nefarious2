@@ -170,6 +170,19 @@ enum rdx_retry rdx_retry_decide(enum rdx_wm wd, int truncated)
   }
 }
 
+uint64_t rdx_lifetime_s(int redact_days, int retention_days, uint64_t stale_s)
+{
+  uint64_t life;
+
+  if (redact_days > 0)
+    life = (uint64_t)redact_days * 86400ULL;
+  else if (retention_days > 0)
+    life = (uint64_t)retention_days * 86400ULL;   /* as long as messages */
+  else
+    return 0;                                    /* messages kept for ever */
+  return life > stale_s ? life : stale_s;
+}
+
 int rdx_retry_next_delay(int prev)
 {
   if (prev <= 0)

@@ -1474,6 +1474,7 @@ static struct FeatureDesc {
   F_B(CHATHISTORY_DB_NOSYNC, 0, 1, 0),
   F_I(CHATHISTORY_DB_SYNC_INTERVAL, 0, 10, 0),      /* seconds between syncs when nosync enabled */
   F_I(CHATHISTORY_RETENTION, 0, 7, feature_notify_chathistory_retention),
+  F_I(CHATHISTORY_REDACT_RETENTION, 0, 0, 0), /* days; 0 = as long as messages, never less than STALE_AFTER */
   F_B(CHATHISTORY_FEDERATION, 0, 1, 0),
   F_B(CHATHISTORY_FED_CHILDREN, 0, 1, 0),   /* A federated channel page asks K-capable stores for its rows' children (CH Q K) and advertises K on CH A S at the next link; answers K regardless (W5 Task 14) */
   F_I(CHATHISTORY_TIMEOUT, 0, 5, 0),

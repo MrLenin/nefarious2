@@ -139,6 +139,20 @@ enum rdx_wm  rdx_watermark_decide(int cut, int truncated, int round, int max_rou
 enum rdx_retry { RDX_RETRY_NONE, RDX_RETRY_BACKOFF, RDX_RETRY_SOON };
 enum rdx_retry rdx_retry_decide(enum rdx_wm wd, int truncated);
 
+/* How long a redaction record (a redact_index row) is kept, in seconds
+ * from the redaction's time; 0 = for ever.  It has its own lifetime, not
+ * its REDACT row's: a server that was away and still holds the redacted
+ * message catches up from it after the REDACT row and the message are
+ * gone here.  From CHATHISTORY_REDACT_RETENTION (@a redact_days),
+ * CHATHISTORY_RETENTION (@a retention_days) and the stale-data limit
+ * (STALE_AFTER, @a stale_s seconds):
+ *  @a redact_days > 0 -> that many days;
+ *  otherwise (automatic) -> @a retention_days days, or for ever when
+ *    messages are kept for ever (@a retention_days <= 0);
+ * and a lifetime that is not for ever is never less than @a stale_s, so a
+ * server back within the stale-data limit can always catch up. */
+uint64_t rdx_lifetime_s(int redact_days, int retention_days, uint64_t stale_s);
+
 /* The catch-up retry's intervals (seconds): RDX_RETRY_FIRST_S after the
  * first failure, doubling, at most RDX_RETRY_MAX_S. */
 #define RDX_RETRY_FIRST_S 30
