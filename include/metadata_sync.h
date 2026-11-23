@@ -47,6 +47,18 @@ struct MdSyncEobEntry {
 struct MdSyncResyncAccount {
   char account[ACCOUNTLEN + 1];   /**< folded, as the store keys are */
   int rows;                        /**< answer rows seen for it */
+  int keep;                        /**< an answer row for it was refused or
+                                    *   dropped here: kept whole */
+};
+
+/** What the receiver made of one stamped account row line
+ * (mdsync_resync_note_row()). */
+enum mdsync_row_fate {
+  MDSYNC_ROW_PIECE,     /**< a piece of a row whose rest is still to come */
+  MDSYNC_ROW_TAKEN,     /**< a whole row past every check: merged (taken,
+                         *   or the local row kept), or converted at the
+                         *   account's CLEAR floor */
+  MDSYNC_ROW_REFUSED    /**< refused or dropped here, for any reason */
 };
 
 /** Accounts per resync batch: the pull request's own bound. */
@@ -311,10 +323,14 @@ extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
  *   IRCv3-aware, no store). */
 extern int mdsync_resync_begin(struct Client *link);
 
-/** A stamped account row arrived whole from @a link: when it is for an
- * account of the link's outstanding resync batch, note it as held by the
- * peer (ms_metadata's "=account" receiver). */
+/** A stamped account row line arrived from @a link, and the receiver
+ * made @a fate of it (ms_metadata's "=account" receiver, for every such
+ * line, whatever became of it).  When @a account is in the link's
+ * outstanding resync batch: a taken row's @a key is held by the peer; a
+ * refused one keeps the account whole (its answer is not known whole
+ * here); a piece counts for nothing yet.  @a key may be NULL (a line too
+ * short to name one: refused). */
 extern void mdsync_resync_note_row(struct Client *link, const char *account,
-                                   const char *key);
+                                   const char *key, enum mdsync_row_fate fate);
 
 #endif /* INCLUDED_metadata_sync_h */

@@ -1906,9 +1906,13 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
  *            and relay "butone" are both scoped to it).
  * @param[in] sptr Attributed origin of the row (relay "src").
  * @param[in] target parv[1], already known to classify as "=account".
+ * @param[out] fate What became of the line: left as the caller set it
+ *            (refused) on every refusal, a piece while the row's rest is
+ *            to come, taken once it is merged or converted.
  */
-static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
-                               int parc, char *parv[], const char *target)
+static int ms_metadata_stamped_row(struct Client *cptr, struct Client *sptr,
+                                   int parc, char *parv[], const char *target,
+                                   enum mdsync_row_fate *fate)
 {
   const char *account_name = target + 1;
   const char *stamp_text;
@@ -1982,6 +1986,8 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   }
 
   chunk_rc = md_chunk_feed(chunk, account_name, stamp_text, wire_key, vis, more, piece);
+  if (chunk_rc == MD_CHUNK_PENDING)
+    *fate = MDSYNC_ROW_PIECE;
   if (chunk_rc != MD_CHUNK_DONE)
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
 
@@ -1999,12 +2005,6 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   in.vis = vis;
   in.value = tombstone ? NULL : chunk->value;
   in.vlen = tombstone ? 0 : chunk->len;
-
-  /* A whole row from this link: the peer holds it.  When the link carries
-   * this store's stale-data resync and the row's account is in the batch
-   * out, it counts for that account's replace (mdsync_resync_note_row()),
-   * whatever becomes of it here. */
-  mdsync_resync_note_row(cptr, account_name, wire_key);
 
   /* The account's CLEAR floor (owner, 2026-11-13): a live row of a key a
    * CLEAR deletes, older than the account's latest CLEAR, was written
@@ -2033,6 +2033,8 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
       /* Announced as the row it replaces was visible (md_notify_vis()). */
       nvis = md_notify_vis(old_rc == 0 ? &old : NULL, &t, vis);
       merge_rc = metadata_account_merge(account_name, wire_key, &t);
+      if (merge_rc >= 0)
+        *fate = MDSYNC_ROW_TAKEN;
       if (merge_rc == 1 || merge_rc == 2) {
         metadata_account_apply_memory_ex(account_name, wire_key, NULL, nvis,
                                          NULL, NULL, merge_rc == 1);
@@ -2082,6 +2084,8 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   }
 
   merge_rc = metadata_account_merge(account_name, wire_key, &in);
+  if (merge_rc >= 0)
+    *fate = MDSYNC_ROW_TAKEN;
   if (merge_rc != 1 && merge_rc != 2)
     return 0;   /* kept the local version (0), or a store error (-1): no relay */
 
@@ -2100,6 +2104,21 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
                                    tombstone ? NULL : chunk->value, vis,
                                    NULL, NULL, merge_rc == 1);
   metadata_emit_versioned(sptr, NULL, cptr, account_name, wire_key, &in);
+  return 0;
+}
+
+/** MD =account (ms_metadata_stamped_row()), then what became of the line
+ * goes to the stale-data resync (mdsync_resync_note_row()): every line,
+ * on every path, so a row of a resync answer this server refuses or drops
+ * keeps its account whole instead of counting as a row the peer does not
+ * hold. */
+static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
+                               int parc, char *parv[], const char *target)
+{
+  enum mdsync_row_fate fate = MDSYNC_ROW_REFUSED;
+
+  ms_metadata_stamped_row(cptr, sptr, parc, parv, target, &fate);
+  mdsync_resync_note_row(cptr, target + 1, parc >= 4 ? parv[3] : NULL, fate);
   return 0;
 }
 

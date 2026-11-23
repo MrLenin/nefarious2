@@ -43,6 +43,7 @@
 #include "db_txn.h"
 #include "db_types.h"
 #include "fake_db.h"
+#include "handlers.h"
 #include "ircd.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
@@ -74,6 +75,7 @@ int feature_int(enum Feature feat)
 {
   switch (feat) {
   case FEAT_METADATA_MAX_KEYS: return 20;
+  case FEAT_METADATA_MAX_VALUE_BYTES: return 300;
   default:                     return 0;
   }
 }
@@ -367,8 +369,49 @@ static void answer(unsigned long seq, const char *const *rows)
   int i;
 
   for (i = 0; rows && rows[i]; i += 2)
-    mdsync_resync_note_row(&peer, rows[i], rows[i + 1]);
+    mdsync_resync_note_row(&peer, rows[i], rows[i + 1], MDSYNC_ROW_TAKEN);
   mdsync_on_pull_end(&peer, seq);
+}
+
+/** A stamped row line "MD =<account> <ms>.0.1 <key> <flags> :<value>"
+ * from @a origin, arriving on the peer's link, through the real receiver
+ * (ms_metadata()).  A NULL @a value sends no value field. */
+static void wire_row(struct Client *origin, const char *account, uint64_t ms,
+                     const char *key, const char *flags, const char *value)
+{
+  char target[64], stamp[MD_STAMP_BUFSIZE];
+  char *parv[7];
+  struct md_stamp st = { 0, 0, 0 };
+  int parc = 5;
+
+  st.ms = ms;
+  st.node = 1;
+  snprintf(target, sizeof(target), "=%s", account);
+  assert_true(md_stamp_format(stamp, sizeof(stamp), &st) > 0);
+  parv[0] = (char *)"";
+  parv[1] = target;
+  parv[2] = stamp;
+  parv[3] = (char *)key;
+  parv[4] = (char *)flags;
+  parv[5] = (char *)value;
+  parv[6] = NULL;
+  if (value)
+    parc = 6;
+  ms_metadata(&peer, origin, parc, parv);
+}
+
+/** "MD . <seq>" from the peer, through the real receiver. */
+static void wire_end(unsigned long seq)
+{
+  char seqtext[32];
+  char *parv[4];
+
+  snprintf(seqtext, sizeof(seqtext), "%lu", seq);
+  parv[0] = (char *)"";
+  parv[1] = (char *)".";
+  parv[2] = seqtext;
+  parv[3] = NULL;
+  ms_metadata(&peer, &peer, 3, parv);
 }
 
 /* ------------------------------------------------------------------ */
@@ -525,7 +568,7 @@ static void a_cut_answer_keeps_the_account(void **state)
   seq = last_request(&peer, accounts, sizeof(accounts));
   for (i = 0; i < MDSYNC_RESYNC_KEYS; i++) {
     snprintf(key, sizeof(key), "k%03d", i);
-    mdsync_resync_note_row(&peer, "ann", key);
+    mdsync_resync_note_row(&peer, "ann", key, MDSYNC_ROW_TAKEN);
   }
   mdsync_on_pull_end(&peer, seq);
   assert_true(has("ann", "mine"));
@@ -623,9 +666,9 @@ static void stray_rows_are_not_counted(void **state)
   static const char *const rows[] = { "zed", "a", NULL };
 
   row("ann", "a", "1", PRE);
-  mdsync_resync_note_row(&peer, "ann", "a");      /* no resync yet */
+  mdsync_resync_note_row(&peer, "ann", "a", MDSYNC_ROW_TAKEN);      /* no resync yet */
   assert_int_equal(mdsync_resync_begin(&peer), 0);
-  mdsync_resync_note_row(&peer, "ann", "a");      /* no batch out yet */
+  mdsync_resync_note_row(&peer, "ann", "a", MDSYNC_ROW_TAKEN);      /* no batch out yet */
   mdsync_link_eob(&peer);
   seq = last_request(&peer, accounts, sizeof(accounts));
   answer(seq, rows);
@@ -649,6 +692,53 @@ static void a_link_lost_mid_sweep_aborts(void **state)
   metadata_emit_versioned(&me, NULL, NULL, "ann", "k", &pre);
   assert_int_equal(count_to(&peer, "=ann"), 1);
   assert_true(has("ann", "a"));
+}
+
+/** An answer row this server refuses or drops -- for any reason, before
+ * or after it is whole -- keeps its account whole: the peer may hold
+ * rows that row stood for.  Driven through the real receiver. */
+static void a_refused_answer_row_keeps_the_account_whole(void **state)
+{
+  char accounts[400], big[400];
+  unsigned long seq;
+  uint64_t ahead = ((uint64_t)T0 + DAY) * 1000;   /* far ahead of the clock */
+
+  memset(big, 'v', 350);                          /* over the value limit */
+  big[350] = '\0';
+  row("ann", "a", "1", PRE);
+  row("ann", "b", "2", PRE);
+  row("bob", "c", "3", PRE);
+  row("bob", "d", "4", PRE);
+  row("cid", "e", "5", PRE);
+  row("cid", "f", "6", PRE);
+  row("dee", "g", "7", PRE);
+  row("dee", "h", "8", PRE);
+  row("eve", "i", "9", PRE);
+  row("eve", "j", "10", PRE);
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+  mdsync_link_eob(&peer);
+  seq = last_request(&peer, accounts, sizeof(accounts));
+  assert_string_equal(accounts, "ann,bob,cid,dee,eve");
+
+  wire_row(&peer, "ann", PRE, "a", "*", "1");
+  wire_row(&peer, "ann", ahead, "x", "*", "new");   /* ahead: dropped */
+  wire_row(&peer, "bob", PRE, "c", "*", "3");
+  wire_row(&peer, "bob", PRE, "y", "Q", "v");       /* bad flags: refused */
+  wire_row(&peer, "cid", PRE, "e", "*", "5");
+  wire_row(&peer, "cid", PRE, "z", "*", big);       /* over the limit */
+  wire_row(&peer, "dee", PRE, "g", "*", "7");
+  wire_row(&peer, "dee", PRE, "9w", "*", "v");      /* not a key */
+  wire_row(&peer, "eve", PRE, "i", "*", "9");       /* a clean answer */
+  wire_end(seq);
+
+  assert_true(has("ann", "b"));
+  assert_true(has("bob", "d"));
+  assert_true(has("cid", "f"));
+  assert_true(has("dee", "h"));
+  assert_true(has("eve", "i"));
+  assert_false(has("eve", "j"));                    /* replaced */
+  assert_int_equal(ended, 1);
+  assert_int_equal(outcome, STALE_RESYNC_DONE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -719,6 +809,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_sweep_goes_a_batch_at_a_time, setup, teardown),
     cmocka_unit_test_setup_teardown(stray_rows_are_not_counted, setup, teardown),
     cmocka_unit_test_setup_teardown(a_link_lost_mid_sweep_aborts, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_refused_answer_row_keeps_the_account_whole, setup, teardown),
     cmocka_unit_test_setup_teardown(colliding_key_names_are_told_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(keys_in_one_bucket_are_told_apart, setup, teardown),
   };
@@ -742,11 +833,10 @@ static void never(const char *what)
 const char *batch_current_id(struct Client *cli) { never("batch_current_id"); }
 struct BouncerSession *bounce_get_session(struct Client *cptr) { never("bounce_get_session"); }
 int bounce_umode_flag_synced(int flag) { never("bounce_umode_flag_synced"); }
-const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibility_str"); }
 struct HLC hlc_global_event(void) { never("hlc_global_event"); }
 int hlc_global_receive(const struct HLC *remote, uint64_t max_forward_ms, uint64_t *ahead_ms) { never("hlc_global_receive"); }
-uint64_t hlc_max_forward_ms(void) { never("hlc_max_forward_ms"); }
-void metadata_notify_subscribers_butone(const char *target, const char *key, const char *value, int visibility, struct Client *butone) { never("metadata_notify_subscribers_butone"); }
+uint64_t hlc_max_forward_ms(void) { return 60000; }
+uint64_t hlc_wall_clock_ms(void) { return (uint64_t)CurrentTime * 1000; }
 void send_batch_end(struct Client *to) { never("send_batch_end"); }
 int send_batch_start(struct Client *to, const char *type) { never("send_batch_start"); }
 void send_fail(struct Client *to, const char *command, const char *code, const char *context, const char *description) { never("send_fail"); }
@@ -756,4 +846,14 @@ int umode_class_default(struct Client *cptr, int flag) { never("umode_class_defa
 void umode_sync_apply(struct Client *cptr, int flag, int on) { never("umode_sync_apply"); }
 void umode_sync_apply_butone(struct Client *cptr, int flag, int on, struct Client *untold) { never("umode_sync_apply_butone"); }
 struct Channel *hSeekChannel(const char *name) { (void)name; return NULL; }
-void metadata_notify_subscribers(const char *target, const char *key, const char *value, int visibility) { never("metadata_notify_subscribers"); }
+
+/* What the real receiver (../m_metadata.o) reaches beyond the stamped-row
+ * and pull-end paths, and what those reach with no client attached. */
+int HighestFd = -1;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+struct Client *hSeekClient(const char *name, int mask) { (void)name; (void)mask; return NULL; }
+size_t client_find_by_session_id(const char *sessid, struct Client **out, size_t max) { never("client_find_by_session_id"); }
+struct Membership *find_channel_member(struct Client *cptr, struct Channel *chptr) { never("find_channel_member"); }
+struct Membership *find_member_link(struct Channel *chptr, const struct Client *cptr) { never("find_member_link"); }
+int labeled_batch_defer(struct Client *sptr) { never("labeled_batch_defer"); }
+void send_fail_ctx(struct Client *to, const char *command, const char *code, const char *description, const char *context_fmt, ...) { never("send_fail_ctx"); }

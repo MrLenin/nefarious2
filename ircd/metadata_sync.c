@@ -1459,17 +1459,19 @@ static void mdsync_resync_next(struct Client *link, struct MdSyncLink *st)
 }
 
 void mdsync_resync_note_row(struct Client *link, const char *account,
-                            const char *key)
+                            const char *key, enum mdsync_row_fate fate)
 {
   struct MdSyncLink *st;
   char folded[ACCOUNTLEN + 1];
   int i;
 
-  if (!link || !cli_serv(link) || !account || !key)
+  if (!link || !cli_serv(link) || !account)
     return;
   st = cli_serv(link)->mdsync;
   if (!st || !st->resync || st->resync_n <= 0)
     return;
+  if (!account[0] || strlen(account) > ACCOUNTLEN)
+    return;   /* not an account name: none of the batch */
   mdsync_pull_key(folded, account);
   for (i = 0; i < st->resync_n; i++) {
     struct MdSyncResyncAccount *ra = &st->resync_batch[i];
@@ -1479,12 +1481,25 @@ void mdsync_resync_note_row(struct Client *link, const char *account,
 
     if (strcmp(ra->account, folded))
       continue;
-    /* Past an uncut answer's size the account is kept whole: no more
-     * keys need keeping. */
-    if (++ra->rows <= MDSYNC_RESYNC_KEYS
-        && (plen = mdsync_resync_pair(pair, sizeof(pair), ra->account, key)) > 0
-        && strset_add(&st->resync_keys, pair, plen) != 0)
-      ra->rows = MDSYNC_RESYNC_KEYS;   /* out of memory: keep it whole */
+    switch (fate) {
+    case MDSYNC_ROW_PIECE:
+      break;   /* the row is not whole yet */
+    case MDSYNC_ROW_REFUSED:
+      /* A row of the answer this server would not take (a stamp ahead of
+       * its clock, a key or flags it refuses, a piece out of order, a
+       * value over its limits, a store error): what the peer holds for
+       * the account is not known whole here, so nothing of it goes. */
+      ra->keep = 1;
+      break;
+    case MDSYNC_ROW_TAKEN:
+      /* Past an uncut answer's size the account is kept whole: no more
+       * keys need keeping. */
+      if (key && ++ra->rows <= MDSYNC_RESYNC_KEYS
+          && (plen = mdsync_resync_pair(pair, sizeof(pair), ra->account, key)) > 0
+          && strset_add(&st->resync_keys, pair, plen) != 0)
+        ra->rows = MDSYNC_RESYNC_KEYS;   /* out of memory: keep it whole */
+      break;
+    }
     return;
   }
 }
@@ -1542,8 +1557,9 @@ static int mdsync_resync_walk_cb(const char *key, const struct md_version *v,
 /** The answer to the outstanding batch is whole ("MD . seq"): replace each
  * account it held rows for (stale_replace_account(): never one whose
  * answer may have been cut, or whose own rows were not all seen or are
- * more than an uncut answer carries -- erring toward keeping stale rows,
- * never toward deleting a row the peer still holds).  A replaced account
+ * more than an uncut answer carries; never one with an answer row this
+ * server refused -- erring toward keeping stale rows, never toward
+ * deleting a row the peer still holds).  A replaced account
  * loses its pre-absence rows the answer did not hold, outright (no
  * tombstone: not a deletion to tell another server of); a live one is
  * dropped from attached users' memory and its subscribers told, as a
@@ -1565,9 +1581,14 @@ static void mdsync_resync_apply(struct Client *link, struct MdSyncLink *st)
   for (i = 0; i < st->resync_n; i++) {
     const struct MdSyncResyncAccount *ra = &st->resync_batch[i];
 
-    if (ra->rows <= 0)
+    if (ra->rows <= 0 && !ra->keep)
       continue;   /* the peer holds nothing for it: kept */
-    st->resync_held++;
+    if (ra->rows > 0)
+      st->resync_held++;
+    if (ra->keep) {
+      st->resync_kept++;   /* a row of its answer was refused: kept */
+      continue;
+    }
     memset(w, 0, sizeof(*w));
     w->ra = ra;
     w->keys = &st->resync_keys;
