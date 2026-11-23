@@ -2919,6 +2919,11 @@ struct FedRequest {
   void *cb_data;                      /**< Custom data for completion callback */
   void (*cleanup_cb)(void *cb_data);  /**< Custom cleanup for cb_data (NULL = MyFree) */
   char label[64];                     /**< Saved label for labeled-response on async completion */
+  /** The hold on the requester's input this request ends when it is freed
+   * (store_job_hold_end()): a SEARCH in=<target> whose answer it completes
+   * (search_in_job_done()).  hold_key 0: none. */
+  int hold_fd;
+  uint64_t hold_key;
 };
 
 /** Record why a subcommand page federates (federation_wanted's reason) and
@@ -5822,6 +5827,14 @@ static void free_fed_request(struct FedRequest *req)
     }
   }
 
+  /* The client whose SEARCH this request answered waited for it: every
+   * way a request ends comes here (its completion or its timeout, both
+   * through the timer's ET_DESTROY), after the answer, if any, was sent.
+   * A client that has gone since holds the key no more, and nothing else
+   * on its descriptor ever holds it. */
+  if (req->hold_key)
+    store_job_hold_end(req->hold_fd, req->hold_key);
+
   MyFree(req);
 }
 
@@ -8446,9 +8459,11 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
 /** The answer to a client's SEARCH in=<target> whose scan is done (@a ran)
  * or was not run: what m_search sent when it scanned on the main loop,
  * from the same rows.  Main thread, under the SEARCH line's label
- * (search_in_job_done()). */
-static void search_in_answer(struct Client *sptr, struct SearchJob *sj,
-                             int ran)
+ * (search_in_job_done()).
+ * @return The federated request that will send the answer (the channel's
+ * rows live on other storage servers too), or NULL: answered here. */
+static struct FedRequest *search_in_answer(struct Client *sptr,
+                                           struct SearchJob *sj, int ran)
 {
   const char *pm_other = NULL;
   int count;
@@ -8457,11 +8472,11 @@ static void search_in_answer(struct Client *sptr, struct SearchJob *sj,
     /* Not run: too many scans waiting, it waited past
      * CHATHISTORY_TIMEOUT, or the store is closing. */
     send_fail(sptr, "SEARCH", "TEMPORARILY_UNAVAILABLE", "*", SEARCH_BUSY_TEXT);
-    return;
+    return NULL;
   }
   if (sj->count < 0) {
     send_fail(sptr, "SEARCH", "INTERNAL_ERROR", "in", "Failed to search history");
-    return;
+    return NULL;
   }
   /* The presence post-filter, as after a page (search_one_target()). */
   count = presence_filter_messages(sptr, sj->target, &sj->rows, sj->count, 0);
@@ -8476,13 +8491,13 @@ static void search_in_answer(struct Client *sptr, struct SearchJob *sj,
                               sj->limit, &sj->sm, fed_reqid_counter + 1)) {
       send_fail(sptr, "SEARCH", "INVALID_PARAMS", "text",
                 "Selectors too long for this channel");
-      return;
+      return NULL;
     }
     req = start_fed_search(sptr, sj->target, sj->in, sj->before, sj->after,
                            sj->limit, &sj->sm, sj->rows, count);
     if (req) {
       sj->rows = NULL;   /* the request's now; complete_search_fed sends */
-      return;
+      return req;
     }
   } else {
     /* Own rows go to the nick as its holder spells it now, as a
@@ -8492,16 +8507,21 @@ static void search_in_answer(struct Client *sptr, struct SearchJob *sj,
     pm_other = live ? cli_name(live) : sj->in;
   }
   search_send(sptr, sj->rows, pm_other, cli_label(sptr));
+  return NULL;
 }
 
 /** Answer a client's SEARCH in=<target> and free its job (main thread,
- * exactly once).  The client is found again (store_job_owner()), which
- * ends the hold on its input; one that has gone is sent nothing. */
+ * exactly once).  The client is found again (store_job_owner_held()); one
+ * that has gone is sent nothing.  The hold on its input ends when it is
+ * answered: here, or when the federated request that answers it ends. */
 static void search_in_job_done(struct StoreJob *job, int ran)
 {
   struct SearchJob *sj = (struct SearchJob *)job;
-  struct Client *sptr = store_job_owner(job);
+  int hold_fd = job->owner_fd;
+  uint64_t hold_key = job->owner;
+  struct Client *sptr = store_job_owner_held(job);
   struct LabeledAnswer st;
+  struct FedRequest *req = NULL;
 
   if (ran)
     search_log_unread(sj->target, &sj->sm);
@@ -8516,8 +8536,17 @@ static void search_in_job_done(struct StoreJob *job, int ran)
 
   if (sptr) {
     labeled_answer_begin(sptr, sj->label, 0, &st);
-    search_in_answer(sptr, sj, ran);
+    req = search_in_answer(sptr, sj, ran);
     labeled_answer_end(sptr, &st);
+    /* The client's later lines wait for the whole answer: when the other
+     * storage servers are still to answer, until the request that sends
+     * it ends (free_fed_request(): its completion, or its timeout,
+     * CHATHISTORY_TIMEOUT seconds after it started); else now. */
+    if (req) {
+      req->hold_fd = hold_fd;
+      req->hold_key = hold_key;
+    } else
+      store_job_hold_end(hold_fd, hold_key);
   }
 
   history_free_messages(sj->rows);

@@ -32,7 +32,10 @@
  * holds its input (s_bsd.c input_awaits_answer()).  It is cleared:
  *  - when done() takes the owner back (store_job_owner()): the hold ends
  *    and the lines the client sent meanwhile are parsed at the next timer
- *    pass;
+ *    pass.  An answer that is not complete when done() runs (a SEARCH
+ *    whose other storage servers are still to answer) keeps the hold
+ *    (store_job_owner_held()) and hands the descriptor and key to what
+ *    completes it, which ends it with store_job_hold_end();
  *  - when the client goes (store_job_client_gone()): it exits, the bouncer
  *    holds its session (the socket closes), or a revive puts a new
  *    connection on it.  The job is then cancelled if no worker has started
@@ -67,21 +70,52 @@ int store_job_hold(struct StoreJob *job, struct Client *cptr)
   return 0;
 }
 
-struct Client *store_job_owner(struct StoreJob *job)
+/** The client on @a fd if it holds @a key, else NULL. */
+static struct Client *holder(int fd, uint64_t key)
 {
   struct Client *cptr;
-  uint64_t key = job->owner;
 
-  job->owner = 0;   /* once */
-  if (!key || job->owner_fd < 0 || job->owner_fd >= MAXCONNECTIONS)
+  if (!key || fd < 0 || fd >= MAXCONNECTIONS)
     return NULL;
-  cptr = LocalClientArray[job->owner_fd];
+  cptr = LocalClientArray[fd];
   if (!cptr || cli_jobcookie(cptr) != key)
     return NULL;    /* gone, and the descriptor is free or another's */
+  return cptr;
+}
+
+struct Client *store_job_owner_held(struct StoreJob *job)
+{
+  struct Client *cptr = holder(job->owner_fd, job->owner);
+
+  job->owner = 0;   /* once */
+  if (!cptr)
+    return NULL;
+  if (IsDead(cptr)) {
+    cli_jobcookie(cptr) = 0;   /* on its way out: nothing to answer */
+    return NULL;
+  }
+  return cptr;
+}
+
+void store_job_hold_end(int fd, uint64_t key)
+{
+  struct Client *cptr = holder(fd, key);
+
+  if (!cptr)
+    return;
   cli_jobcookie(cptr) = 0;
-  if (IsDead(cptr))
-    return NULL;    /* on its way out: nothing to answer, nothing to resume */
-  client_input_resume(cptr);
+  if (!IsDead(cptr))
+    client_input_resume(cptr);
+}
+
+struct Client *store_job_owner(struct StoreJob *job)
+{
+  int fd = job->owner_fd;
+  uint64_t key = job->owner;
+  struct Client *cptr = store_job_owner_held(job);
+
+  if (cptr)
+    store_job_hold_end(fd, key);
   return cptr;
 }
 

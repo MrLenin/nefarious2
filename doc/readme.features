@@ -1013,8 +1013,10 @@ their turn, in order.  With 64 scans waiting, a new one is not run: the
 asking server gets a partial answer at once, as it does for a scan that
 waited past CHATHISTORY_TIMEOUT, and a local client gets FAIL SEARCH
 TEMPORARILY_UNAVAILABLE, as it does then too.  A client whose SEARCH is
-being scanned has its later commands wait until it is answered, so its
-replies stay in order (as for an OPER whose password is being checked);
+being scanned has its later commands wait until it is answered -- when
+other storage servers are asked too, until their answers are in or
+CHATHISTORY_TIMEOUT has passed -- so its replies stay in order (as for an
+OPER whose password is being checked);
 one that leaves meanwhile is sent nothing, and its scan is dropped if no
 worker has started it.  An allocation that fails on a worker ends the
 server with one line to syslog (and to stderr when the server kept it:

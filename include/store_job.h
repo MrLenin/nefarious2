@@ -142,6 +142,18 @@ extern int store_job_hold(struct StoreJob *job, struct Client *cptr);
  * or NULL when it has gone -- nothing is sent then. */
 extern struct Client *store_job_owner(struct StoreJob *job);
 
+/** store_job_owner() for an answer done() does not complete itself: the
+ * client that asked, still held, or NULL when it has gone.  Whatever
+ * completes the answer ends the hold with store_job_hold_end(), given the
+ * job's owner_fd and owner (read them before this call: it clears the
+ * owner). */
+extern struct Client *store_job_owner_held(struct StoreJob *job);
+
+/** End the hold on the client on descriptor @a fd if it still holds
+ * @a key: its waiting lines are parsed at the next timer pass.  Nothing
+ * when it has gone, or the descriptor is another client's.  Main thread. */
+extern void store_job_hold_end(int fd, uint64_t key);
+
 /** @a cptr's connection is going: it exits, the bouncer holds it, or a
  * revive puts a new connection on it.  Its job, if it has one, answers
  * nobody, and is cancelled if no worker has started it; its hold ends. */

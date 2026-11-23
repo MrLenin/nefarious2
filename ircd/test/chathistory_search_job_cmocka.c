@@ -82,6 +82,8 @@ struct Client *FindNServer(const char *numeric)
 
 struct Client *findNUser(const char *yxx)
 {
+  if (!strcmp(yxx, "ABAAC"))
+    return &asker;                /* a local client's SEARCH (below) */
   return strcmp(yxx, "CDAAB") ? NULL : &requester;
 }
 
@@ -514,10 +516,13 @@ static void client_setup(void)
   fed_setup(0);
 }
 
+static int sent_at_resume;        /**< lines sent when the input resumed */
+
 void client_input_resume(struct Client *cptr)
 {
   resumed_client = cptr;
   resumes++;
+  sent_at_resume = nsent;
 }
 
 struct Channel *hSeekChannel(const char *name)
@@ -650,10 +655,34 @@ struct ConfItem *find_conf_byhost(struct SLink *lp, const char *host, int statma
   return NULL;    /* no U-lined server */
 }
 
+static EventCallBack timer_call;  /**< the last timer's callback */
+
 struct Timer *timer_init(struct Timer *timer) { return timer; }
 void timer_add(struct Timer *timer, EventCallBack call, void *data,
-               enum TimerType type, time_t value) { timers_added++; }
-void timer_del(struct Timer *timer) { timers_deleted++; }
+               enum TimerType type, time_t value)
+{
+  timers_added++;
+  t_data(timer) = data;
+  timer_call = call;
+}
+
+/** The event loop delivers @a type for @a timer (timer_run()). */
+static void timer_event(struct Timer *timer, enum EventType type)
+{
+  struct Event ev;
+
+  memset(&ev, 0, sizeof(ev));
+  ev.ev_type = type;
+  ev.ev_gen.gen_timer = timer;
+  timer_call(&ev);
+}
+
+/* timer_del() ends a timer with ET_DESTROY, at once (ircd_events.c). */
+void timer_del(struct Timer *timer)
+{
+  timers_deleted++;
+  timer_event(timer, ET_DESTROY);
+}
 
 static void fed_setup(int on)
 {
@@ -831,8 +860,10 @@ static int teardown(void **state)
   while (nsent > 0)
     free(sent[--nsent].text);
   for (i = 0; i < MAX_FED_REQUESTS; i++)
-    if (fed_requests[i])
+    if (fed_requests[i]) {
+      fed_requests[i]->timer_active = 0;   /* no ET_DESTROY: freed here */
       free_fed_request(fed_requests[i]);
+    }
   return 0;
 }
 
@@ -1742,7 +1773,137 @@ static void the_federated_part_starts_after_the_scan(void **state)
   assert_int_equal(nlines, 1);                  /* CH Q ... S to CD */
   assert_non_null(strstr(lines[0], "Q #Chan S "));
   assert_int_equal(nsent, 0);                   /* the answer comes later */
+  assert_true(cli_jobcookie(&asker) != 0);      /* and the client waits for it */
+  assert_int_equal(resumes, 0);
+  assert_all_given_back();
+}
+
+/** The search request in flight, if any. */
+static struct FedRequest *the_fed_request(void)
+{
+  struct FedRequest *req = NULL;
+  int i;
+
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i]) {
+      assert_null(req);
+      req = fed_requests[i];
+    }
+  return req;
+}
+
+/** A SEARCH that federates is answered when its federated request ends,
+ * not when its scan is done: the client stays held from the SEARCH line
+ * to the search batch, and its later lines wait until the batch has gone
+ * out.  The storage server answers; the request completes. */
+static void a_federated_search_holds_the_client_until_its_batch(void **state)
+{
+  struct FedRequest *req;
+  uint64_t key;
+  int i, close_at = -1;
+
+  fed_setup(1);
+  features_on = 1;
+  search_line("in=#chan;text=needle", "F1");
+  key = cli_jobcookie(&asker);
+  assert_true(key != 0);
+  worker_runs();
+  callback_runs();
+  req = the_fed_request();
+  assert_non_null(req);
+  /* Still held: the request is out, nothing is answered yet. */
+  assert_int_equal(cli_jobcookie(&asker), key);
+  assert_int_equal(resumes, 0);
+  assert_int_equal(nsent, 0);
+
+  /* The storage server's E: the request completes (the real path). */
+  req->servers_pending = 0;
+  complete_fed_request(req);
+  assert_null(the_fed_request());       /* timer_del: ET_DESTROY freed it */
   assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_int_equal(resumes, 1);
+  assert_ptr_equal(resumed_client, &asker);
+  for (i = 0; i < nsent; i++)
+    if (strstr(sent[i].text, " BATCH -"))
+      close_at = i;
+  assert_true(close_at >= 0);
+  assert_true(strncmp(sent[0].text, "@label=F1 ", 10) == 0);
+  assert_true(sent_at_resume > close_at);   /* after the batch closed */
+  assert_all_given_back();
+}
+
+/** No storage server answers: the request's timeout (CHATHISTORY_TIMEOUT)
+ * answers with what it has, and the hold ends with it. */
+static void a_federated_search_is_released_at_its_timeout(void **state)
+{
+  struct FedRequest *req;
+
+  fed_setup(1);
+  search_line("in=#chan;text=needle", NULL);
+  worker_runs();
+  callback_runs();
+  req = the_fed_request();
+  assert_non_null(req);
+  assert_true(cli_jobcookie(&asker) != 0);
+
+  timer_event(&req->timer, ET_EXPIRE);  /* timer_run(): expiry ... */
+  assert_true(nsent > 0);               /* the local rows, answered */
+  assert_true(cli_jobcookie(&asker) != 0);  /* not freed yet */
+  timer_event(&req->timer, ET_DESTROY); /* ... then the destroy */
+  assert_null(the_fed_request());
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_int_equal(resumes, 1);
+  assert_int_equal(sent_at_resume, nsent);
+  assert_all_given_back();
+}
+
+/** The client leaves while its federated request is out, and the next
+ * connection on its descriptor holds an answer of its own.  The request
+ * ends answering nobody, and releases nobody: not the successor. */
+static void a_federated_search_of_a_client_that_left_releases_nobody(void **state)
+{
+  struct FedRequest *req;
+
+  fed_setup(1);
+  search_line("in=#chan;text=needle", NULL);
+  worker_runs();
+  callback_runs();
+  req = the_fed_request();
+  assert_non_null(req);
+
+  chathistory_forget_client(&asker);    /* exit_one_client() */
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  client_make(&successor, &successor_con, &successor_user, "bob", "AAC");
+  cli_jobcookie(&successor) = 0x5eed;   /* held for its own command */
+
+  req->servers_pending = 0;
+  complete_fed_request(req);
+  assert_null(the_fed_request());
+  assert_int_equal(nsent, 0);
+  assert_int_equal(resumes, 0);
+  assert_int_equal(cli_jobcookie(&successor), 0x5eed);
+  assert_all_given_back();
+}
+
+/** With no pool the scan runs inside m_search(), and a SEARCH that
+ * federates leaves it with the client still held: the request's end
+ * releases it, as with a pool. */
+static void without_a_pool_a_federated_search_still_holds(void **state)
+{
+  struct FedRequest *req;
+
+  pool_on = 0;
+  fed_setup(1);
+  search_line("in=#chan;text=needle", NULL);
+  req = the_fed_request();
+  assert_non_null(req);
+  assert_true(cli_jobcookie(&asker) != 0);
+  assert_int_equal(resumes, 0);
+  req->servers_pending = 0;
+  complete_fed_request(req);
+  assert_int_equal(cli_jobcookie(&asker), 0);
+  assert_int_equal(resumes, 1);
+  assert_true(sent_at_resume == nsent && nsent > 0);
   assert_all_given_back();
 }
 
@@ -1787,6 +1948,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_refused_search_in_is_temporarily_unavailable, setup, teardown),
     cmocka_unit_test_setup_teardown(a_waiting_search_in_is_answered_when_the_store_closes, setup, teardown),
     cmocka_unit_test_setup_teardown(the_federated_part_starts_after_the_scan, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_federated_search_holds_the_client_until_its_batch, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_federated_search_is_released_at_its_timeout, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_federated_search_of_a_client_that_left_releases_nobody, setup, teardown),
+    cmocka_unit_test_setup_teardown(without_a_pool_a_federated_search_still_holds, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
