@@ -145,6 +145,10 @@ int mdsync_resync_begin(struct Client *link)
 
 int webpush_resync_begin(struct Client *link) { (void)link; return -1; }
 
+/* The resync deadline's minute (metadata_sync.c), counted. */
+static int resync_ticks;
+void mdsync_resync_tick(void) { resync_ticks++; }
+
 /* STATS lines. */
 static char report[2048];
 int send_reply(struct Client *to, int reply, ...)
@@ -357,7 +361,9 @@ static void the_minute_writes_linked_while_linked(void **state)
   stale_marks_load();
   md_puts = wp_puts = 0;
   CurrentTime = T0 + 60;
+  resync_ticks = 0;
   stale_marks_tick();
+  assert_int_equal(resync_ticks, 1);   /* the resync deadline's minute too */
   assert_int_equal(md_puts, 0);
   assert_int_equal(wp_puts, 0);
   assert_false(stale_marks_linked_now());

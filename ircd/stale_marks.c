@@ -247,6 +247,8 @@ void stale_marks_tick(void)
     if (changed)
       row_put((enum stale_store_id)id, 0);
   }
+  /* A metadata resync whose peer stopped answering ends. */
+  mdsync_resync_tick();
 }
 
 /** Start store @a id's resync with @a peer.  @return 0 when started. */

@@ -842,6 +842,67 @@ static void an_empty_answer_after_other_lines_holds_nothing(void **state)
   assert_int_equal(outcome, STALE_RESYNC_NOTHING);
 }
 
+/** A request the peer never answers: past MDSYNC_RESYNC_TIMEOUT the sweep
+ * ends as aborted (still suspect), nothing is removed, the withholding
+ * ends; a late answer changes nothing. */
+static void a_sweep_the_peer_never_answers_ends(void **state)
+{
+  char accounts[400];
+  unsigned long seq;
+  struct md_version pre = version(PRE, "old");
+  static const char *const rows[] = { "ann", "a", NULL };
+
+  row("ann", "a", "1", PRE);
+  row("ann", "b", "2", PRE);
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+  mdsync_resync_tick();                    /* before its end of burst */
+  assert_int_equal(ended, 0);
+  CurrentTime += 10;
+  mdsync_link_eob(&peer);
+  seq = last_request(&peer, accounts, sizeof(accounts));
+  CurrentTime += MDSYNC_RESYNC_TIMEOUT;
+  mdsync_resync_tick();
+  assert_int_equal(ended, 0);              /* not past it yet */
+  CurrentTime += 1;
+  mdsync_resync_tick();
+  assert_int_equal(ended, 1);
+  assert_int_equal(outcome, STALE_RESYNC_ABORTED);
+
+  nsent = 0;
+  metadata_emit_versioned(&me, NULL, NULL, "ann", "k", &pre);
+  assert_int_equal(count_to(&peer, "=ann"), 1);
+  answer(seq, rows);                       /* late */
+  assert_true(has("ann", "b"));
+  assert_int_equal(requests_to(&peer), 0);
+  assert_int_equal(ended, 1);
+}
+
+/** The deadline is per request: each batch gets its own. */
+static void each_request_has_its_own_deadline(void **state)
+{
+  char accounts[400], name[16];
+  unsigned long seq;
+  int i;
+  static const char *const rows[] = { "acct00", "k", NULL };
+
+  for (i = 0; i < 20; i++) {
+    snprintf(name, sizeof(name), "acct%02d", i);
+    row(name, "k", "v", PRE);
+  }
+  assert_int_equal(mdsync_resync_begin(&peer), 0);
+  mdsync_link_eob(&peer);
+  seq = last_request(&peer, accounts, sizeof(accounts));
+  CurrentTime += MDSYNC_RESYNC_TIMEOUT - 10;
+  answer(seq, rows);                       /* the second batch goes */
+  CurrentTime += MDSYNC_RESYNC_TIMEOUT - 10;
+  mdsync_resync_tick();
+  assert_int_equal(ended, 0);
+  CurrentTime += 11;
+  mdsync_resync_tick();
+  assert_int_equal(ended, 1);
+  assert_int_equal(outcome, STALE_RESYNC_ABORTED);
+}
+
 /* ------------------------------------------------------------------ */
 /* Exact membership: a delete never rests on a hash                    */
 /* ------------------------------------------------------------------ */
@@ -914,6 +975,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_relayed_row_is_not_an_answer_row, setup, teardown),
     cmocka_unit_test_setup_teardown(only_the_lines_straight_before_the_end_are_the_answer, setup, teardown),
     cmocka_unit_test_setup_teardown(an_empty_answer_after_other_lines_holds_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_sweep_the_peer_never_answers_ends, setup, teardown),
+    cmocka_unit_test_setup_teardown(each_request_has_its_own_deadline, setup, teardown),
     cmocka_unit_test_setup_teardown(colliding_key_names_are_told_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(keys_in_one_bucket_are_told_apart, setup, teardown),
   };

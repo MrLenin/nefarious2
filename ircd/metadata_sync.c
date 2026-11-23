@@ -1156,6 +1156,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
   if (st->eob_seq_next == 0)   /* wrapped past ULONG_MAX: 0 means "unqueued" */
     st->eob_seq_next = 1;
   st->eob_outstanding_seq = st->eob_seq_next;
+  st->resync_asked_at = CurrentTime;   /* a resync sweep waits on it too */
 
   mdsync_send_pull(link, st->eob_outstanding_seq, scope, batch, n);
   st->eob_requests_sent++;
@@ -1242,8 +1243,10 @@ void mdsync_link_eob(struct Client *link)
   }
   /* A stale-data resync pending with this link sweeps after the attached
    * accounts (mdsync_eob_send_next), in the same turn. */
-  if (st->resync)
+  if (st->resync) {
     st->resync_sweeping = 1;
+    st->resync_asked_at = CurrentTime;
+  }
 
   if (total == 0) {
     MyFree(dedup);
@@ -1462,8 +1465,36 @@ static void mdsync_resync_next(struct Client *link, struct MdSyncLink *st)
   if (st->eob_seq_next == 0)
     st->eob_seq_next = 1;
   st->eob_outstanding_seq = st->eob_seq_next;
+  st->resync_asked_at = CurrentTime;
   mdsync_send_pull(link, st->eob_outstanding_seq, 'R', batch, n);
   mdsync_resync_report(link, st);
+}
+
+void mdsync_resync_tick(void)
+{
+  struct DLink *lp, *next;
+
+  if (!mdsync_resync_links || !cli_serv(&me))
+    return;
+  for (lp = cli_serv(&me)->down; lp; lp = next) {
+    struct Client *link = lp->value.cptr;
+    struct MdSyncLink *st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
+
+    next = lp->next;
+    if (!st || !st->resync || !st->resync_sweeping || !st->eob_outstanding_seq
+        || CurrentTime - st->resync_asked_at <= MDSYNC_RESYNC_TIMEOUT)
+      continue;
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: stale-data resync with %C: no answer to request %lu "
+              "in %ds - ended, still suspect", link, st->eob_outstanding_seq,
+              MDSYNC_RESYNC_TIMEOUT);
+    /* A batch of the sweep's own that went unanswered is given up: a late
+     * "MD ." for it is a stray.  A request of the attached accounts stays
+     * that queue's own. */
+    if (st->resync_n > 0)
+      st->eob_outstanding_seq = 0;
+    mdsync_resync_end(link, st, STALE_RESYNC_ABORTED);
+  }
 }
 
 /** Drop what was noted of the outstanding batch's answer: the rows noted

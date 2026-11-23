@@ -58,7 +58,8 @@ extern void stale_marks_load(void);
 
 /** The minute heartbeat: while a server is linked directly, every open
  * store's linked mark is now; a store suspect for longer than the limit
- * stops being suspect. */
+ * stops being suspect; a metadata resync whose peer stopped answering
+ * ends (mdsync_resync_tick()). */
 extern void stale_marks_tick(void);
 
 /** The last direct server link went: linked is now. */

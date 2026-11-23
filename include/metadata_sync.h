@@ -64,6 +64,12 @@ enum mdsync_row_fate {
 /** Accounts per resync batch: the pull request's own bound. */
 #define MDSYNC_RESYNC_BATCH 16
 
+/** How long (seconds) a resync sweep waits for the answer to one request
+ * before it ends as if the link went (mdsync_resync_tick()).  The peer
+ * writes an answer whole the moment it reads the request, so only a
+ * request it dropped, or a link lagging by minutes, runs it out. */
+#define MDSYNC_RESYNC_TIMEOUT 300
+
 /** Size of a link's pull-back ring (MdSyncLink.pullback). */
 #define MDSYNC_PULLBACK_RING 64
 
@@ -117,6 +123,8 @@ struct MdSyncLink {
   unsigned int resync_replaced;    /**< rows removed */
   unsigned int resync_kept;        /**< accounts kept whole (answer maybe cut) */
   int resync_n;                    /**< accounts in the outstanding batch */
+  time_t resync_asked_at;          /**< when the request the sweep waits on
+                                    *   went out */
   /** The answer to the outstanding batch is the run of this link's own
    * rows (sent under its numeric) for the batch's accounts that comes
    * straight before its "MD .": the peer writes the answer whole, in one
@@ -331,6 +339,11 @@ extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
  * @return 0 when started, -1 when @a link cannot carry it (not
  *   IRCv3-aware, no store). */
 extern int mdsync_resync_begin(struct Client *link);
+
+/** The minute: a resync sweep that has waited longer than
+ * MDSYNC_RESYNC_TIMEOUT for the answer to its request ends as aborted
+ * (the store stays suspect), as if the link went. */
+extern void mdsync_resync_tick(void);
 
 /** A stamped account row line arrived from @a link, from @a origin (the
  * line's source), and the receiver made @a fate of it (ms_metadata's
