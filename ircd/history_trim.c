@@ -105,13 +105,18 @@
  * the messages key rebuilt from the record's stored ts (never from ms),
  * both msgid_index forms, the ml_content and matching ml_paste rows for
  * HTC_F_ML, a reply_index entry per non-empty reply_parent/redact_parent
- * recorded as that row's CHILD, the redact_index row for HTC_F_REDACT,
- * and the by_time/by_owner rows -- plus the pending accounting delta and
- * touched-target bookkeeping described above.  A row's OWN children
- * (replies, redactions) are never touched.  The one cascade runs the
- * other way: a REDACT row takes the original it redacts with it
- * (delete_redacted_parent), since a redaction lives only in its REDACT
- * row and an original left behind would replay the redacted text.  A row
+ * recorded as that row's CHILD, and the by_time/by_owner rows -- plus the
+ * pending accounting delta and touched-target bookkeeping described
+ * above.  A REDACT row's redaction record (redact_index) is not the
+ * row's: it stays for its own lifetime, so a server that was away is
+ * still told of the redaction after the row is gone here, and goes by
+ * htrim_redact_expire (a losing incarnation's purge, which undoes the
+ * redaction, takes it with the row).  A row's OWN children (replies,
+ * redactions) are never touched.  The one cascade runs the other way: a
+ * REDACT row takes the original it redacts with it
+ * (delete_redacted_parent), since this store hides an original only
+ * through its REDACT row and an original left behind would replay the
+ * redacted text.  A row
  * reached twice in one slice -- by its walk and by a REDACT row's delete
  * -- is deleted and counted once (the slice's deleted-key set).  None of it is
  * visible to a reader until the batch commits; a failed commit leaves
@@ -1890,7 +1895,10 @@ int htrim_delete_row(struct htrim_slice *s, enum htrim_path path,
     ikl = htc_msgid_key(ik, sizeof ik, msgid, target);
     if (ikl < 0)
       return delete_index_only(s, path, bt_key, bt_klen, rec, counted);
-    if ((rec->flags & HTC_F_REDACT) && g.st.redact) {
+    /* The redaction record outlives its REDACT row (htrim_redact_expire);
+     * only a purge undoes the redaction, and the record with it. */
+    if ((rec->flags & HTC_F_REDACT) && g.st.redact
+        && path == HTRIM_PATH_INCARNATION) {
       xkl = rdx_key_build(xk, sizeof xk, ms, msgid);
       if (xkl < 0)
         return delete_index_only(s, path, bt_key, bt_klen, rec, counted);
@@ -3725,6 +3733,39 @@ void htrim_pass_start(const struct htrim_params *p)
     g.ts_later = 0;
     g.ts_armed = 1;
   }
+}
+
+int htrim_redact_expire(uint64_t before_ms)
+{
+  unsigned char hi[8];
+  struct db_iter *it;
+  const void *k;
+  size_t kl = 0;
+  int rc, due = 0;
+
+  if (!g.inited || !g.st.redact || !before_ms)
+    return 0;
+  /* The oldest key: anything to do?  A key shorter than a record's time
+   * is no record, and sorts first: it goes with them. */
+  it = db_iter_open(g.st.env, g.st.redact, NULL);
+  if (!it)
+    return -1;
+  rc = db_iter_seek_first(it);
+  if (rc == DB_OK && db_iter_valid(it)) {
+    k = db_iter_key(it, &kl);
+    due = kl < 8 || bt_key_ms(k, kl) < before_ms;
+  }
+  db_iter_close(it);
+  if (rc != DB_OK && rc != DB_NOTFOUND)
+    return -1;
+  if (!due)
+    return 0;
+  /* [first key, be64(before_ms)): every record older than the bound.  The
+   * watermark row's key is eight 0xff bytes and more, after any bound. */
+  htc_be64(hi, before_ms);
+  if (db_delete_range(g.st.env, g.st.redact, "", 0, hi, sizeof hi) != DB_OK)
+    return -1;
+  return 1;
 }
 
 int htrim_ageout_pending(void)

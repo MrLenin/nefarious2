@@ -896,6 +896,33 @@ static void history_trim_warn_evict(void)
                        (unsigned long long)cap);
 }
 
+uint64_t history_redact_lifetime_s(void)
+{
+  return rdx_lifetime_s(feature_int(FEAT_CHATHISTORY_REDACT_RETENTION),
+                        feature_int(FEAT_CHATHISTORY_RETENTION),
+                        (uint64_t)stale_limit());
+}
+
+/** Redaction records older than their lifetime (history_redact_lifetime_s)
+ * go, once per pass: a record outlives its REDACT row, so a server back
+ * after an absence can be told of a redaction this store no longer holds
+ * a row of.  A failure is said each pass it happens; the next pass tries
+ * again. */
+static void history_redact_expire(uint64_t now_ms)
+{
+  uint64_t life_ms = history_redact_lifetime_s() * 1000ULL;
+  const char *err;
+
+  if (!life_ms || now_ms <= life_ms)
+    return;                                     /* kept for ever */
+  if (htrim_redact_expire(now_ms - life_ms) >= 0)
+    return;
+  err = db_env_last_error(history_db_env);
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "history: expired redaction records not deleted: %s; the next "
+            "maintenance pass tries again", err ? err : "no backend detail");
+}
+
 void history_trim_tick(int pass_start)
 {
   struct htrim_params p;
@@ -925,6 +952,7 @@ void history_trim_tick(int pass_start)
    * backfill). */
   if (pass_start) {
     htrim_pass_start(&p);
+    history_redact_expire(p.now_ms);
     /* Coverage grows as days pass: the floor ages a whole day with no
      * slice moving it.  The callback re-reads history_coverage_days()
      * and tells peers only a change. */

@@ -738,6 +738,11 @@ extern int history_redact_index_scan(uint64_t since_ms, int limit,
                                      history_rdx_cb cb, void *ctx, int *truncated);
 extern uint64_t history_redact_watermark_get(void);
 extern int history_redact_watermark_set(uint64_t ms);
+/* How long this store keeps a redaction record, in seconds from the
+ * redaction's time (0 = for ever): rdx_lifetime_s() over
+ * CHATHISTORY_REDACT_RETENTION, CHATHISTORY_RETENTION and STALE_AFTER.
+ * The trim deletes older records once per maintenance pass. */
+extern uint64_t history_redact_lifetime_s(void);
 
 /** Query context messages (reactions, redacts) for a set of parent msgids.
  * Looks up the reply index to find TAGMSG(+draft/react) and REDACT events

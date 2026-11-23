@@ -817,8 +817,10 @@ static void test_delete_row_removes_every_index(void **state)
   assert_false(key_exists(st.reply, k, (size_t)n));
   n = htc_reply_child_key(k, sizeof k, "#t", "P1", "100.000", "M1");
   assert_false(key_exists(st.reply, k, (size_t)n));
+  /* The redaction record is not the row's: it lives its own lifetime
+   * (htrim_redact_expire). */
   n = rdx_key_build(xk, sizeof xk, 100000, "M1");
-  assert_false(key_exists(st.redact, xk, (size_t)n));
+  assert_true(key_exists(st.redact, xk, (size_t)n));
   assert_false(key_exists(st.ml_content, "M1", 2));
   assert_false(key_exists(st.ml_paste, "M1-sekret", 9));
   btl = bt_of(bt, sizeof bt, "#t", "100.000", "M1");
@@ -826,11 +828,11 @@ static void test_delete_row_removes_every_index(void **state)
   n = htc_bo_key(bo, sizeof bo, "a:bob", bt, (size_t)btl);
   assert_false(key_exists(st.by_owner, bo, (size_t)n));
 
-  /* Only the other row's rows are left. */
+  /* Only the other row's rows are left, and the redaction record. */
   assert_int_equal(1, fake_db_rows(st.messages));
   assert_int_equal(2, fake_db_rows(st.msgid));
   assert_int_equal(0, fake_db_rows(st.reply));
-  assert_int_equal(0, fake_db_rows(st.redact));
+  assert_int_equal(1, fake_db_rows(st.redact));
   assert_int_equal(0, fake_db_rows(st.ml_content));
   assert_int_equal(0, fake_db_rows(st.ml_paste));
   assert_int_equal(1, fake_db_rows(st.by_time));
@@ -1366,11 +1368,12 @@ static void test_backfill_ages_out_old_uncounted(void **state)
   run_until_idle(&p);
   assert_int_equal(1, htrim_backfill_done());
   assert_int_equal(1, htrim_stats()->deleted[HTRIM_PATH_BACKFILL]);
-  /* Every row of OLD is gone; K1's and CUT's stay. */
+  /* Every row of OLD is gone but its redaction record; K1's and CUT's
+   * stay. */
   assert_int_equal(2, fake_db_rows(st.messages));
   assert_int_equal(4, fake_db_rows(st.msgid));
   assert_int_equal(0, fake_db_rows(st.reply));
-  assert_int_equal(0, fake_db_rows(st.redact));
+  assert_int_equal(1, fake_db_rows(st.redact));
   assert_int_equal(0, fake_db_rows(st.ml_content));
   assert_int_equal(0, fake_db_rows(st.ml_paste));
   assert_int_equal(2, fake_db_rows(st.by_time));
@@ -2064,9 +2067,10 @@ static void ageout_pass(const struct htrim_params *p)
 
 /** Whether every row the store path wrote for (target, ts, msgid) is
  * there (@a want 1) or gone (@a want 0): its messages row, both msgid
- * forms, its reply_index entries as a child, its redact_index row
- * (HTC_F_REDACT), its multiline content and paste row (HTC_F_ML), its
- * by_time row and its by_owner row. */
+ * forms, its reply_index entries as a child, its multiline content and
+ * paste row (HTC_F_ML), its by_time row and its by_owner row.  Its
+ * redaction record (redact_index, HTC_F_REDACT) is there either way: it
+ * outlives the row (htrim_redact_expire). */
 static void assert_row_rows(const char *target, const char *ts, const char *msgid,
                             const char *owner, unsigned char flags,
                             const char *reply_parent, const char *redact_parent,
@@ -2091,7 +2095,7 @@ static void assert_row_rows(const char *target, const char *ts, const char *msgi
   }
   if (flags & HTC_F_REDACT) {
     n = rdx_key_build(xk, sizeof xk, htc_parse_ms(ts), msgid);
-    assert_int_equal(want, key_exists(st.redact, xk, (size_t)n));
+    assert_int_equal(1, key_exists(st.redact, xk, (size_t)n));
   }
   if (flags & HTC_F_ML) {
     assert_int_equal(want, key_exists(st.ml_content, msgid, strlen(msgid)));
@@ -2142,7 +2146,7 @@ static void test_ageout_below_cutoff_only(void **state)
   assert_int_equal(1, fake_db_rows(st.messages));
   assert_int_equal(2, fake_db_rows(st.msgid));
   assert_int_equal(0, fake_db_rows(st.reply));
-  assert_int_equal(0, fake_db_rows(st.redact));
+  assert_int_equal(1, fake_db_rows(st.redact));   /* A8's record */
   assert_int_equal(0, fake_db_rows(st.ml_content));
   assert_int_equal(0, fake_db_rows(st.ml_paste));
   assert_int_equal(1, fake_db_rows(st.by_time));
@@ -2276,7 +2280,7 @@ static void test_ageout_failed_commit_is_whole_rows(void **state)
   assert_int_equal(0, fake_db_rows(st.messages));
   assert_int_equal(0, fake_db_rows(st.msgid));
   assert_int_equal(0, fake_db_rows(st.reply));
-  assert_int_equal(0, fake_db_rows(st.redact));
+  assert_int_equal(10, fake_db_rows(st.redact));  /* the records stay */
   assert_int_equal(0, fake_db_rows(st.ml_content));
   assert_int_equal(0, fake_db_rows(st.ml_paste));
   assert_int_equal(0, fake_db_rows(st.by_time));
@@ -2503,12 +2507,12 @@ static void test_ageout_backfill_row_behind_walk_is_late(void **state)
   assert_acct_matches_cf();
 }
 
-/* Task 5 review M2: an aged-out REDACT row takes its redact_index row,
- * whose key the store built from htc_parse_ms(the row's own ts) and the
- * delete rebuilds from the by_time key's ms -- also for a ts that is not
- * in the canonical <sec>.<3 digits> form.  A younger REDACT row keeps
- * its own. */
-static void test_ageout_redact_takes_its_index_row(void **state)
+/* An aged-out REDACT row leaves its redaction record (redact_index): the
+ * record lives its own lifetime (htrim_redact_expire), so a server that
+ * was away can still be told of the redaction.  Every row goes, the
+ * record's key (built from htc_parse_ms(the row's own ts), also for a ts
+ * not in the canonical <sec>.<3 digits> form) stays. */
+static void test_ageout_redact_keeps_its_index_row(void **state)
 {
   struct htrim_params p = bf_params(0);
   char t1[32], t2[32], t3[32];
@@ -2527,7 +2531,7 @@ static void test_ageout_redact_takes_its_index_row(void **state)
   assert_row_rows("#t", t1, "RD1", "a:bob", HTC_F_REDACT, "", "P1", 0);
   assert_row_rows("#t", t2, "RD2", "a:bob", HTC_F_REDACT, "", "P2", 0);
   assert_row_rows("#t", t3, "RD3", "a:bob", HTC_F_REDACT, "", "P3", 1);
-  assert_int_equal(1, fake_db_rows(st.redact));
+  assert_int_equal(3, fake_db_rows(st.redact));
   assert_int_equal(2, htrim_stats()->deleted[HTRIM_PATH_AGEOUT]);
 }
 
@@ -3256,7 +3260,7 @@ static void test_ageout_skewed_redact_takes_original(void **state)
   assert_row_rows("#c", to, "ORIG", "a:bob", 0, "", "", 0);
   assert_row_rows("#c", tk, "KEEP", "a:bob", 0, "", "", 1);
   assert_int_equal(0, fake_db_rows(st.reply));
-  assert_int_equal(0, fake_db_rows(st.redact));
+  assert_int_equal(1, fake_db_rows(st.redact));   /* RDX's record */
   assert_int_equal(2, htrim_stats()->deleted[HTRIM_PATH_AGEOUT]);
   assert_int_equal(total - rr.bytes - ro.bytes, htc_acct_total(htrim_acct()));
   assert_int_equal(rk.bytes, htc_acct_owner(htrim_acct(), "a:bob"));
@@ -3502,22 +3506,111 @@ static void test_evict_redaction_chain_stops_at_redact(void **state)
 }
 
 /* A purge deletes a REDACT row of the incarnation that lost, and leaves the
- * original: another incarnation's row is not the loser's to delete. */
+ * original: another incarnation's row is not the loser's to delete.  The
+ * redaction is undone with every other action of the losing side, so its
+ * record goes too (the only delete that takes one with its row). */
 static void test_purge_redact_keeps_original(void **state)
 {
+  unsigned char xk[RDX_KEY_MAX];
   uint64_t bob;
+  int n;
   (void)state;
 
   load_acct();
   seed_sized("#c", 1000, "ORIG", "a:bob", 100);
   seed_redact("#c", 1001, "RDX", "a:mod", "ORIG", 100);
   bob = htc_acct_owner(htrim_acct(), "a:bob");
+  n = rdx_key_build(xk, sizeof xk, 1001000, "RDX");
+  assert_true(key_exists(st.redact, xk, (size_t)n));
 
   assert_int_equal(1, del_row(HTRIM_PATH_INCARNATION, "#c", "1001.000", "RDX", 1));
   assert_int_equal(0, row_present("#c", 1001, "RDX"));
+  assert_false(key_exists(st.redact, xk, (size_t)n));
   assert_int_equal(1, row_present("#c", 1000, "ORIG"));
   assert_int_equal(bob, htc_acct_owner(htrim_acct(), "a:bob"));
   assert_int_equal(0, htc_acct_owner(htrim_acct(), "a:mod"));
+  assert_acct_matches_cf();
+}
+
+/** Whether the redaction record of REDACT @a msgid at @a ms is there. */
+static int rdx_record(uint64_t ms, const char *msgid)
+{
+  unsigned char xk[RDX_KEY_MAX];
+  int n = rdx_key_build(xk, sizeof xk, ms, msgid);
+  assert_true(n > 0);
+  return key_exists(st.redact, xk, (size_t)n);
+}
+
+/** Put a redaction record alone (as a catch-up keeps one whose REDACT row
+ * it does not store), and the catch-up watermark row. */
+static void put_rdx(uint64_t ms, const char *msgid)
+{
+  struct db_writebatch *wb = db_writebatch_new(env);
+  unsigned char xk[RDX_KEY_MAX];
+  int n = rdx_key_build(xk, sizeof xk, ms, msgid);
+  assert_true(n > 0);
+  assert_non_null(wb);
+  assert_int_equal(DB_OK, db_writebatch_put(wb, st.redact, xk, (size_t)n, "r", 1));
+  assert_int_equal(DB_OK, db_writebatch_commit(wb, 0));
+  db_writebatch_destroy(wb);
+}
+
+static const unsigned char rdx_wm[10] =
+  { 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,'w','m' };
+
+static void put_rdx_wm(void)
+{
+  struct db_writebatch *wb = db_writebatch_new(env);
+  assert_non_null(wb);
+  assert_int_equal(DB_OK, db_writebatch_put(wb, st.redact, rdx_wm, sizeof rdx_wm, "123", 3));
+  assert_int_equal(DB_OK, db_writebatch_commit(wb, 0));
+  db_writebatch_destroy(wb);
+}
+
+/* A redaction record goes at its own lifetime: every record older than
+ * the bound (strictly) is deleted; one at the bound or newer stays, and
+ * so does the catch-up watermark row, whatever the bound.  The REDACT
+ * row a record belongs to is not touched: the rows go at message
+ * retention.  A bound of 0 (records kept for ever) deletes nothing. */
+static void test_redact_records_expire_at_their_lifetime(void **state)
+{
+  (void)state;
+
+  load_acct();
+  put_rdx_wm();
+  put_rdx(1000, "A");
+  put_rdx(1999, "B");
+  put_rdx(2000, "C");
+  seed_redact("#c", 3, "RDR", "a:mod", "ORIG", 100);   /* record at 3000 */
+  put_rdx(4000, "D");
+  assert_int_equal(6, fake_db_rows(st.redact));
+
+  assert_int_equal(0, htrim_redact_expire(0));          /* for ever */
+  assert_int_equal(6, fake_db_rows(st.redact));
+  assert_int_equal(0, htrim_redact_expire(1000));       /* none older */
+  assert_int_equal(6, fake_db_rows(st.redact));
+
+  assert_int_equal(1, htrim_redact_expire(2000));
+  assert_false(rdx_record(1000, "A"));
+  assert_false(rdx_record(1999, "B"));
+  assert_true(rdx_record(2000, "C"));
+  assert_true(rdx_record(3000, "RDR"));
+  assert_true(rdx_record(4000, "D"));
+  assert_true(key_exists(st.redact, rdx_wm, sizeof rdx_wm));
+  assert_int_equal(0, htrim_redact_expire(2000));       /* done already */
+
+  /* Past the record of a REDACT row still stored: the record goes, the
+   * row and its link to the original stay. */
+  assert_int_equal(1, htrim_redact_expire(3001));
+  assert_false(rdx_record(3000, "RDR"));
+  assert_int_equal(1, row_present("#c", 3, "RDR"));
+  assert_int_equal(1, redact_link("#c", "ORIG", 3, "RDR"));
+
+  /* The furthest bound there is: every record, never the watermark. */
+  assert_int_equal(1, htrim_redact_expire(UINT64_MAX));
+  assert_int_equal(1, fake_db_rows(st.redact));
+  assert_true(key_exists(st.redact, rdx_wm, sizeof rdx_wm));
+  assert_int_equal(0, htrim_redact_expire(UINT64_MAX));
   assert_acct_matches_cf();
 }
 
@@ -5877,7 +5970,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_ageout_failed_commit_is_whole_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_single_target_one_emptiness_check, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_pass_start_catches_late_row, setup, teardown),
-    cmocka_unit_test_setup_teardown(test_ageout_redact_takes_its_index_row, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_ageout_redact_keeps_its_index_row, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_pass_start_resumes_past_drained_head, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_backfill_row_behind_walk_is_late, setup, teardown),
     cmocka_unit_test_setup_teardown(test_slice_budget_learns_commit_cost, setup, teardown),
@@ -5907,6 +6000,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_ageout_index_only_then_redact, setup, teardown),
     cmocka_unit_test_setup_teardown(test_evict_redaction_chain_stops_at_redact, setup, teardown),
     cmocka_unit_test_setup_teardown(test_purge_redact_keeps_original, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_redact_records_expire_at_their_lifetime, setup, teardown),
     cmocka_unit_test_setup_teardown(test_backfill_skips_original_cascaded_same_slice, setup, teardown),
     cmocka_unit_test_setup_teardown(test_evict_cascade_counts_toward_later_owner, setup, teardown),
     cmocka_unit_test_setup_teardown(test_evict_cascade_unreadable_cross_owner_once, setup, teardown),

@@ -422,10 +422,13 @@ void htrim_slice_set_phase(struct htrim_slice *s, enum htrim_phase ph);
 /** THE delete: stage the removal of one stored row and every index row
  * that names it -- its messages row (key from rec->ts verbatim), both
  * msgid-index forms, its multiline content and paste rows, its own
- * reply_index entries as a CHILD (never its children's), its redact_index
- * row, its by_time and by_owner rows -- on @a s's batch, and record its
- * accounting delta (-rec->bytes, only when @a counted), its touched
- * target and the @a path counter, all applied at commit.
+ * reply_index entries as a CHILD (never its children's), its by_time and
+ * by_owner rows -- on @a s's batch, and record its accounting delta
+ * (-rec->bytes, only when @a counted), its touched target and the @a path
+ * counter, all applied at commit.  A REDACT row's redaction record
+ * (redact_index) stays: it lives its own lifetime (htrim_redact_expire),
+ * except on HTRIM_PATH_INCARNATION, whose purge undoes the redaction and
+ * deletes the record with the row.
  *
  * A REDACT row (HTC_F_REDACT with a redact parent) takes the original it
  * redacts with it, under the same @a path and in the same batch, whenever
@@ -536,6 +539,19 @@ int htrim_evict_warning(uint64_t *total, uint64_t *high, uint64_t *cap);
  * Call it before the pass's first slice: each maintenance tick, and on a
  * retention change.  May log. */
 void htrim_pass_start(const struct htrim_params *p);
+
+/** Delete every redaction record (redact_index row) whose time is older
+ * than @a before_ms (strictly), in one range delete: a record lives its
+ * own lifetime, not its REDACT row's (no other delete takes one, but a
+ * losing incarnation's purge).  Keys at or after @a before_ms stay, the
+ * catch-up watermark row among them whatever the bound (its key sorts
+ * after every record's).  The delete is issued only when the oldest
+ * record is older than the bound, so a pass with nothing to expire leaves
+ * no range tombstone.  @a before_ms 0 (records kept for ever), or no
+ * redact CF: nothing.
+ * @return 1 records were deleted, 0 none were due, -1 the read or the
+ * delete failed (the store's last error says why). */
+int htrim_redact_expire(uint64_t before_ms);
 
 /** @return non-zero while an age-out pass is open: rows past the
  * cutoff may remain (STATS "Backlog: age-out yes"). */

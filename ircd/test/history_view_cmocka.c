@@ -56,6 +56,7 @@
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_reply.h"
+#include "redact_index.h"
 #include "send.h"
 #include "stale.h"
 #include "store_job.h"
@@ -110,6 +111,9 @@ struct Channel *GlobalChannelList;
  * stamped 2023, so 1 puts all of them past retention). */
 static int retention_days;
 
+/** CHATHISTORY_REDACT_RETENTION, in days; 0 = automatic. */
+static int redact_days;
+
 /** STALE_AFTER, in seconds. */
 static int stale_after = 1209600;
 
@@ -121,6 +125,7 @@ int feature_int(enum Feature feat)
   switch (feat) {
   case FEAT_HISTORY_MAP_SIZE_MB: return 64;
   case FEAT_CHATHISTORY_RETENTION: return retention_days;
+  case FEAT_CHATHISTORY_REDACT_RETENTION: return redact_days;
   default: return 0;
   }
 }
@@ -455,6 +460,7 @@ static int case_setup(void **state)
   open_views = 0;
   next_row = 0;
   retention_days = 0;
+  redact_days = 0;
   snprintf(store_dir, sizeof store_dir, "%s/histviewXXXXXX",
            tmp && *tmp ? tmp : "/tmp");
   assert_non_null(mkdtemp(store_dir));
@@ -565,6 +571,87 @@ static void a_trimmed_redaction_still_hides_in_the_view(void **state)
   view_close(view);
   history_free_messages(before.rows);
   history_free_messages(after.rows);
+}
+
+/** What a redaction catch-up scan returned. */
+struct RdxSeen {
+  int n;
+  uint64_t time_ms;
+  char redact_msgid[RDX_MSGID_MAX];
+  struct rdx_val v;
+};
+
+static void rdx_seen(uint64_t time_ms, const char *redact_msgid,
+                     const struct rdx_val *v, void *ctx)
+{
+  struct RdxSeen *seen = (struct RdxSeen *)ctx;
+
+  seen->n++;
+  seen->time_ms = time_ms;
+  snprintf(seen->redact_msgid, sizeof seen->redact_msgid, "%s", redact_msgid);
+  seen->v = *v;
+}
+
+static int rdx_scan(struct RdxSeen *seen)
+{
+  int truncated = -1, n;
+
+  memset(seen, 0, sizeof *seen);
+  n = history_redact_index_scan(0, 100, rdx_seen, seen, &truncated);
+  assert_int_equal(n, seen->n);
+  assert_int_equal(truncated, 0);
+  return seen->n;
+}
+
+/** The redaction record outlives its REDACT row.  The trim at message
+ * retention takes the redacted message and the REDACT row together, and
+ * the record stays, whole -- target, the redacted msgid, who, account,
+ * reason, the REDACT's own msgid and time -- so a server that was away
+ * and still holds the message is told of it: the catch-up answer (CH D)
+ * is made of exactly what the scan returns.  Once older than its own
+ * lifetime (CHATHISTORY_REDACT_RETENTION; automatic here: retention, but
+ * at least STALE_AFTER) it goes at the next pass; the catch-up
+ * watermark stays. */
+static void a_trimmed_redaction_keeps_its_catchup_record(void **state)
+{
+  struct HistoryMessage *m = NULL;
+  struct RdxSeen seen;
+  int i;
+
+  (void)state;
+  store_rows(30);
+  redact_row(27);                          /* red0000027, at row 30's time */
+  assert_int_equal(history_redact_watermark_set(1234), 0);
+  assert_int_equal(rdx_scan(&seen), 1);
+
+  retention_days = 1;                      /* every row is from 2023 */
+  redact_days = 20000;                     /* records: 2023 is inside it */
+  history_trim_start();
+  for (i = 0; i < 10; i++)
+    history_trim_tick(i == 0);
+  assert_int_equal(history_lookup_message(TARGET, "row0000027", &m), 1);
+  assert_null(m);
+  assert_int_equal(history_lookup_message(TARGET, "red0000027", &m), 1);
+  assert_null(m);
+  assert_int_equal(history_lookup_message(TARGET, "row0000026", &m), 1);
+  assert_null(m);
+
+  assert_int_equal(rdx_scan(&seen), 1);
+  assert_int_equal(seen.time_ms, BASE_SEC * 1000ULL + 30);
+  assert_string_equal(seen.redact_msgid, "red0000027");
+  assert_string_equal(seen.v.target, TARGET);
+  assert_string_equal(seen.v.parent_msgid, "row0000027");
+  assert_string_equal(seen.v.sender, "op!user@host");
+  assert_string_equal(seen.v.account, "opacct");
+  assert_string_equal(seen.v.reason, "gone");
+
+  /* Automatic: one day of retention, so the stale limit's 14 days; the
+   * 2023 record is past it. */
+  redact_days = 0;
+  for (i = 0; i < 3; i++)
+    history_trim_tick(i == 0);
+  assert_int_equal(rdx_scan(&seen), 0);
+  assert_int_equal(history_redact_watermark_get(), 1234);
 }
 
 /** Is the walk at its first row?  (And, while it is, nothing else.) */
@@ -756,6 +843,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_view_walk_reads_the_store_as_it_was,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_trimmed_redaction_still_hides_in_the_view,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_trimmed_redaction_keeps_its_catchup_record,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_worker_walk_returns_what_the_main_thread_walk_did,
                                     case_setup, case_teardown),
