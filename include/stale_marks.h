@@ -73,6 +73,15 @@ extern void stale_marks_shutdown(void);
  * @param[in] cptr The new direct link. */
 extern void stale_marks_link_up(struct Client *cptr);
 
+/** A resync of store @a id with @a peer ended (@a outcome): done clears
+ * suspect on disk; otherwise the store stays suspect. */
+extern void stale_marks_resync_end(enum stale_store_id id, struct Client *peer,
+                                   enum stale_resync_outcome outcome);
+
+/** Progress of store @a id's resync, for STATS stale. */
+extern void stale_marks_resync_progress(enum stale_store_id id,
+                                        const char *text);
+
 /** Is a server linked directly (cli_serv(&me)->down)? */
 extern int stale_marks_linked_now(void);
 

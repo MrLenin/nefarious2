@@ -2406,3 +2406,20 @@ it has open has been seen linked within the limit, is older than the
 limit (a new server is never an authority) and is not suspect.  The
 flag is sent to the directly linked server only; other servers ignore
 it.
+
+A suspect metadata store resyncs with the first directly linked server
+that claims C.  Until that ends, none of its account metadata stamped
+before it went away (the "pre-absence" rows) is sent to that server.
+It then asks that server about every account it holds rows for, and for
+each account the server answered with at least one row, its own
+pre-absence rows the answer did not hold are removed; rows in both
+merge as usual, and rows written since it came back stay.  An account
+the server holds nothing for keeps everything, so nothing held only by
+the returning server is lost (an account whose every key was deleted
+elsewhere can therefore get its old values back).  An account whose
+answer may have been cut short (as many rows as one answer carries), or
+that holds more rows than one answer carries, keeps everything too.
+When every account has been asked the store is current.  If the server
+held no account data at all the store stays suspect, and so it does if
+the link goes first; the next server claiming C starts again.  "STATS
+stale" shows the progress.

@@ -361,6 +361,20 @@ extern int metadata_account_floor_get(const char *account, struct md_stamp *out)
 extern void metadata_account_floor_raise(const char *account,
                                          const struct md_stamp *tc);
 
+/** The accounts the store holds rows for (value rows or tombstones),
+ * after @a after in store order ("" = from the first), at most @a max of
+ * them, folded as the store keys are; channel rows are skipped.  For the
+ * stale-data resync's sweep: at most two seeks per account listed.
+ * @return how many were written to @a out. */
+extern int metadata_accounts_after(const char *after,
+                                   char out[][ACCOUNTLEN + 1], int max);
+
+/** Remove @a account's row for @a key outright: its value row and its
+ * clock row, leaving no tombstone (the stale-data resync's replace: a row
+ * a current server does not hold, not a deletion to tell anyone of).
+ * @return 0, or -1 on error. */
+extern int metadata_account_forget(const char *account, const char *key);
+
 /** Whether @a account has a CLEAR floor in force (md_floor_in_force()). */
 extern int metadata_account_floor_in_force(const char *account);
 

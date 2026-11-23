@@ -152,3 +152,28 @@ int stale_row_pre_absence(uint64_t stamp_ms, time_t stale_mark)
     return 0;
   return stamp_ms <= (uint64_t)stale_mark * 1000ULL + 999ULL;
 }
+
+/* ------------------------------------------------------------------ */
+/* Per-account replace (the metadata resync)                           */
+/* ------------------------------------------------------------------ */
+
+int stale_replace_account(int answer_rows, int local_rows, int local_complete,
+                          int cap)
+{
+  /* Keep everything unless the answer is known whole: this errs toward
+   * keeping stale rows, never toward deleting a row the peer holds. */
+  return answer_rows > 0 && answer_rows < cap
+         && local_complete && local_rows <= cap;
+}
+
+int stale_replace_row(uint64_t stamp_ms, time_t stale_mark, int replicable,
+                      int in_answer)
+{
+  return replicable && !in_answer && stale_row_pre_absence(stamp_ms, stale_mark);
+}
+
+enum stale_resync_outcome stale_resync_outcome(unsigned int accounts,
+                                               unsigned int held)
+{
+  return (accounts == 0 || held > 0) ? STALE_RESYNC_DONE : STALE_RESYNC_NOTHING;
+}

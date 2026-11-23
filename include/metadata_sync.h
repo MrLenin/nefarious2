@@ -15,6 +15,9 @@
 #ifndef INCLUDED_ircd_defs_h
 #include "ircd_defs.h"          /* ACCOUNTLEN */
 #endif
+#ifndef INCLUDED_strset_h
+#include "strset.h"
+#endif
 
 struct Client;
 
@@ -34,6 +37,21 @@ struct MdSyncEobEntry {
  * struct, not an opaque buffer, so that addition is a field, not a
  * redesign.
  */
+/** Rows one pull answer carries for an account at most (the reply's cap,
+ * MDSYNC_MAX_ROWS in metadata_sync.c): an answer that reached it may have
+ * been cut. */
+#define MDSYNC_RESYNC_KEYS 128
+
+/** One account of a link's outstanding stale-data resync batch: what the
+ * peer's answer held for it (mdsync_resync_note_row()). */
+struct MdSyncResyncAccount {
+  char account[ACCOUNTLEN + 1];   /**< folded, as the store keys are */
+  int rows;                        /**< answer rows seen for it */
+};
+
+/** Accounts per resync batch: the pull request's own bound. */
+#define MDSYNC_RESYNC_BATCH 16
+
 /** Size of a link's pull-back ring (MdSyncLink.pullback). */
 #define MDSYNC_PULLBACK_RING 64
 
@@ -70,6 +88,27 @@ struct MdSyncLink {
     time_t at;
   } pullback[MDSYNC_PULLBACK_RING];
   unsigned int pullback_next;      /**< the ring's next slot to reuse */
+
+  /** The stale-data resync with this link (stale_marks.h): from the link
+   * coming up (mdsync_resync_begin(), before our burst) until the sweep
+   * ends.  While set, no account row stamped at or before the store's
+   * boundary goes to this link.  The sweep asks this link, in the end-of-
+   * burst queue's own one-request-in-flight turn after the attached
+   * accounts, about every account the store holds, MDSYNC_RESYNC_BATCH
+   * at a time, and replaces an account's pre-absence rows with what its
+   * answer held (mdsync_on_pull_end()). */
+  int resync;
+  int resync_sweeping;             /**< the batches have begun (its EOB) */
+  char resync_after[ACCOUNTLEN + 1]; /**< the last account asked ("": none) */
+  unsigned int resync_accounts;    /**< accounts asked so far */
+  unsigned int resync_held;        /**< ... that the answer held rows for */
+  unsigned int resync_replaced;    /**< rows removed */
+  unsigned int resync_kept;        /**< accounts kept whole (answer maybe cut) */
+  int resync_n;                    /**< accounts in the outstanding batch */
+  struct MdSyncResyncAccount *resync_batch; /**< MDSYNC_RESYNC_BATCH of them */
+  /** What the answer to the outstanding batch held: "<account>\0<key>",
+   * both folded, compared byte for byte (a delete never rests on a hash). */
+  struct strset resync_keys;
 };
 
 /** Return this link's chunk-reassembly state, lazily allocating
@@ -261,5 +300,21 @@ extern void mdsync_link_eob(struct Client *link);
  * @param[in] seq The sequence number it echoed back.
  */
 extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
+
+/** Start the stale-data resync of this (suspect) metadata store with
+ * @a link, a direct peer that claimed its stores current: called when the
+ * link comes up, before our burst to it (stale_marks_link_up()).  From
+ * now no account row stamped at or before the store's boundary goes to
+ * @a link (burst, pull answers, relays); the sweep starts at its end of
+ * burst (mdsync_link_eob()).  Ends with stale_marks_resync_end().
+ * @return 0 when started, -1 when @a link cannot carry it (not
+ *   IRCv3-aware, no store). */
+extern int mdsync_resync_begin(struct Client *link);
+
+/** A stamped account row arrived whole from @a link: when it is for an
+ * account of the link's outstanding resync batch, note it as held by the
+ * peer (ms_metadata's "=account" receiver). */
+extern void mdsync_resync_note_row(struct Client *link, const char *account,
+                                   const char *key);
 
 #endif /* INCLUDED_metadata_sync_h */

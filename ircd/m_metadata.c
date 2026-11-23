@@ -2000,6 +2000,12 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   in.value = tombstone ? NULL : chunk->value;
   in.vlen = tombstone ? 0 : chunk->len;
 
+  /* A whole row from this link: the peer holds it.  When the link carries
+   * this store's stale-data resync and the row's account is in the batch
+   * out, it counts for that account's replace (mdsync_resync_note_row()),
+   * whatever becomes of it here. */
+  mdsync_resync_note_row(cptr, account_name, wire_key);
+
   /* The account's CLEAR floor (owner, 2026-11-13): a live row of a key a
    * CLEAR deletes, older than the account's latest CLEAR, was written
    * before it -- a value a server held that the CLEAR's deletes did not

@@ -440,6 +440,108 @@ int metadata_meta_get(const char *name, char *out, size_t outsz)
   return 1;
 }
 
+/** The first target name of @a cf at or after the key @a seek (@a slen
+ * bytes; 0: from the first), as stored (folded), into @a out.
+ * @return 1 found, 0 none, -1 error or a name too long for @a out. */
+static int first_target_from(struct db_cf *cf, const char *seek, size_t slen,
+                             char *out, size_t outsz)
+{
+  struct db_iter *it = db_iter_open(metadata_db_env, cf, /*snap=*/NULL);
+  const char *k;
+  size_t klen, nlen;
+  int rc;
+
+  if (!it)
+    return -1;
+  rc = slen ? db_iter_seek(it, seek, slen) : db_iter_seek_first(it);
+  if (rc != DB_OK || !db_iter_valid(it)) {
+    db_iter_close(it);
+    return 0;
+  }
+  k = (const char *)db_iter_key(it, &klen);
+  for (nlen = 0; nlen < klen && k[nlen] != KEY_SEP; nlen++)
+    ;
+  if (nlen >= outsz) {
+    /* Longer than any name: stand in its first outsz-1 bytes, which sort
+     * at or before it (the caller skips it as not an account). */
+    nlen = outsz - 1;
+  }
+  memcpy(out, k, nlen);
+  out[nlen] = '\0';
+  db_iter_close(it);
+  return 1;
+}
+
+/** See include/metadata.h.  Both column families hold a name's rows under
+ * "<folded name>\0<key>"; the next name after N starts at or after
+ * "N\x01" (no name holds a control byte), so each step is one seek per
+ * family, the smaller of the two names found the next one.  Channel rows
+ * live in the same families and are skipped (they all sort before the
+ * first account, so a whole sweep passes them once). */
+int metadata_accounts_after(const char *after, char out[][ACCOUNTLEN + 1],
+                            int max)
+{
+  char pos[CHANNELLEN + 2];
+  size_t plen = 0;
+  int n = 0;
+
+  if (!metadata_lmdb_available || !out || max <= 0)
+    return 0;
+  if (after && after[0]) {
+    plen = strlen(after);
+    if (plen > CHANNELLEN)
+      return 0;
+    db_casefold_bytes(pos, after, plen);
+    pos[plen++] = '\x01';
+  }
+  while (n < max) {
+    char a[CHANNELLEN + 1], b[CHANNELLEN + 1];
+    const char *next;
+    int ra = first_target_from(metadata_cf, pos, plen, a, sizeof(a));
+    int rb = first_target_from(metadata_clock_cf, pos, plen, b, sizeof(b));
+    size_t nlen;
+
+    if (ra < 0 || rb < 0)
+      break;
+    if (!ra && !rb)
+      break;
+    next = !ra ? b : !rb ? a : (strcmp(a, b) <= 0 ? a : b);
+    nlen = strlen(next);
+    if (nlen > CHANNELLEN)
+      break;
+    if (next[0] && !strchr("#&+!", next[0]) && nlen <= ACCOUNTLEN)
+      memcpy(out[n++], next, nlen + 1);
+    memcpy(pos, next, nlen);
+    pos[nlen] = '\x01';
+    plen = nlen + 1;
+  }
+  return n;
+}
+
+/** See include/metadata.h. */
+int metadata_account_forget(const char *account, const char *key)
+{
+  char keybuf[CHANNELLEN + METADATA_KEY_LEN + 2];
+  struct db_writebatch *wb;
+  int keylen, rc;
+
+  if (!metadata_lmdb_available || !account || !key)
+    return -1;
+  keylen = build_lmdb_key(keybuf, sizeof(keybuf), account, key);
+  if (keylen < 0)
+    return -1;
+  wb = db_writebatch_new(metadata_db_env);
+  if (!wb)
+    return -1;
+  rc = db_writebatch_del(wb, metadata_cf, keybuf, (size_t)keylen);
+  if (rc == DB_OK || rc == DB_NOTFOUND)
+    rc = db_writebatch_del(wb, metadata_clock_cf, keybuf, (size_t)keylen);
+  if (rc == DB_OK || rc == DB_NOTFOUND)
+    rc = db_writebatch_commit(wb, /*sync_durably=*/0);
+  db_writebatch_destroy(wb);
+  return rc == DB_OK ? 0 : -1;
+}
+
 /** See include/stale_marks.h. */
 int metadata_meta_put(const char *name, const char *val, int durable)
 {
@@ -1730,6 +1832,8 @@ void metadata_lmdb_shutdown(void) { }
 int metadata_lmdb_is_available(void) { return 0; }
 int metadata_meta_get(const char *name, char *out, size_t outsz) { (void)name; (void)out; (void)outsz; return -1; }
 int metadata_meta_put(const char *name, const char *val, int durable) { (void)name; (void)val; (void)durable; return -1; }
+int metadata_accounts_after(const char *after, char out[][ACCOUNTLEN + 1], int max) { (void)after; (void)out; (void)max; return 0; }
+int metadata_account_forget(const char *account, const char *key) { (void)account; (void)key; return -1; }
 int metadata_account_get(const char *account, const char *key, char *value) { return -1; }
 int metadata_account_get_vis(const char *account, const char *key, char *value, size_t value_len, int *visibility) { (void)account; (void)key; (void)value; (void)value_len; (void)visibility; return -1; }
 int metadata_account_set(const char *account, const char *key, const char *value, int visibility) { (void)visibility; return -1; }

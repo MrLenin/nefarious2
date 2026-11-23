@@ -473,6 +473,68 @@ static void the_marks_row_lives_in_the_default_family(void **state)
   assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
 }
 
+/* ------------------------------------------------------------------ */
+/* The resync's store walk: metadata_accounts_after / _account_forget  */
+/* ------------------------------------------------------------------ */
+
+/** Every account the store holds a row for -- value rows or tombstones
+ * only -- once each, in store order, resuming after the last one given;
+ * channel rows are not accounts. */
+static void the_accounts_are_listed_in_order(void **state)
+{
+  char out[16][ACCOUNTLEN + 1];
+  int n;
+
+  put_value("bob", "avatar", "T0|x");
+  put_value("bob", "url", "T0|x");
+  put_clock("bob", "avatar", 1000, 0);
+  put_clock("amy", "avatar", 1000, 1);         /* tombstone only */
+  put_value("cid", "bio", "T0|x");             /* keys are stored folded */
+  put_value("#chan", "topic-ish", "T0|x");     /* a channel */
+  put_clock("dee", "k", 1000, 1);
+
+  n = metadata_accounts_after("", out, 16);
+  assert_int_equal(n, 4);
+  assert_string_equal(out[0], "amy");
+  assert_string_equal(out[1], "bob");
+  assert_string_equal(out[2], "cid");
+  assert_string_equal(out[3], "dee");
+
+  n = metadata_accounts_after("", out, 2);
+  assert_int_equal(n, 2);
+  assert_string_equal(out[1], "bob");
+  n = metadata_accounts_after("BOB", out, 2);  /* the name is folded */
+  assert_int_equal(n, 2);
+  assert_string_equal(out[0], "cid");
+  assert_string_equal(out[1], "dee");
+  assert_int_equal(metadata_accounts_after("dee", out, 2), 0);
+  /* A name between two: the next one. */
+  n = metadata_accounts_after("bo", out, 1);
+  assert_int_equal(n, 1);
+  assert_string_equal(out[0], "bob");
+}
+
+/** Forgetting a key removes its value row and its clock row outright (no
+ * tombstone); the account's other keys stay. */
+static void a_forgotten_key_leaves_no_trace(void **state)
+{
+  struct db_cf *md = cf_named("metadata"), *clock = cf_named("metadata_clock");
+  struct md_version v;
+  char buf[64];
+
+  put_value("eve", "avatar", "T0|P:x");
+  put_clock("eve", "avatar", 5000, 0);
+  put_value("eve", "url", "T0|P:y");
+  put_clock("eve", "url", 5000, 0);
+  put_clock("eve", "bio", 5000, 1);
+  assert_int_equal(metadata_account_forget("EVE", "avatar"), 0);
+  assert_int_equal(metadata_account_forget("eve", "bio"), 0);
+  assert_int_equal(fake_db_rows(md), 1);
+  assert_int_equal(fake_db_rows(clock), 1);
+  assert_int_equal(metadata_account_get_version("eve", "avatar", &v, buf, sizeof(buf)), 1);
+  assert_int_equal(metadata_account_get_version("eve", "url", &v, buf, sizeof(buf)), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -494,6 +556,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_limit_below_a_minute_is_a_minute, setup, teardown),
     cmocka_unit_test_setup_teardown(the_clear_floor_lives_at_least_the_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marks_row_lives_in_the_default_family, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_accounts_are_listed_in_order, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_forgotten_key_leaves_no_trace, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

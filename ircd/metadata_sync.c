@@ -25,9 +25,16 @@
 #include "metadata_sync.h"
 #include "msg.h"
 #include "send.h"
+#include "stale.h"
+#include "stale_marks.h"
+#include "strset.h"
 #include "struct.h"
 
+#include <stdio.h>
 #include <string.h>
+
+static void mdsync_resync_end(struct Client *link, struct MdSyncLink *st,
+                              enum stale_resync_outcome outcome);
 
 /** Largest value slice sent on one MD =account wire line (W4 plan's
  * "chunk <=300 value bytes per line" bound). */
@@ -77,11 +84,41 @@ void mdsync_link_free(struct Client *server)
   if (!serv || !serv->mdsync)
     return;
 
+  /* A resync still under way ends with the link: the store stays suspect,
+   * and the next current peer starts it again. */
+  if (serv->mdsync->resync)
+    mdsync_resync_end(server, serv->mdsync, STALE_RESYNC_ABORTED);
+
   /* Task 10: the EOB re-pull queue dies with the link -- nothing left
    * to drain it once this server's Client goes away. */
   MyFree(serv->mdsync->eob_queue);
   MyFree(serv->mdsync);
   serv->mdsync = NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* The stale-data resync (stale_marks.h)                               */
+/* ------------------------------------------------------------------ */
+
+/** Links with a resync pending (MdSyncLink.resync): while there is none,
+ * the emitter's broadcast path costs nothing more. */
+static unsigned int mdsync_resync_links;
+
+/** The metadata store's boundary while it is resyncing (0: none). */
+static time_t mdsync_resync_mark(void)
+{
+  const struct stale_store *s = stale_marks_store(STALE_STORE_METADATA);
+
+  return s ? s->m.stale_mark : 0;
+}
+
+/** Is @a v held back from @a link: a resync with it is pending and the
+ * row is stamped at or before the store's boundary (stamp 0 included)? */
+static int mdsync_withheld(struct Client *link, const struct md_version *v)
+{
+  struct MdSyncLink *st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
+
+  return st && st->resync && stale_row_pre_absence(v->st.ms, mdsync_resync_mark());
 }
 
 /** Send one already-formatted MD =account line to its destination(s):
@@ -135,6 +172,24 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
    * sendcmdto_serv_butone_v3, which skips non-aware links itself. */
   if (one && !IsIRCv3Aware(one))
     return;
+
+  /* The stale-data resync: a pre-absence row never goes to a link whose
+   * resync is pending -- sent to it alone (burst, pull answer) or in a
+   * broadcast (a relay), which then goes link by link. */
+  if (one && mdsync_withheld(one, v))
+    return;
+  if (!one && mdsync_resync_links
+      && stale_row_pre_absence(v->st.ms, mdsync_resync_mark())) {
+    struct DLink *lp;
+
+    for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+      struct Client *link = lp->value.cptr;
+
+      if (link != butone && IsServer(link) && IsIRCv3Aware(link))
+        metadata_emit_versioned(src, link, NULL, account, key, v);
+    }
+    return;
+  }
 
   if (md_stamp_format(stamp_text, sizeof(stamp_text), &v->st) < 0)
     return;
@@ -396,6 +451,9 @@ void mdsync_limit_notice(struct Client *link, const char *target,
 /** Largest number of rows (live + tombstone) a pull reply sends for one
  * account (W4 plan bound: "MDSYNC_MAX_ROWS"). */
 #define MDSYNC_MAX_ROWS 128
+
+/* The resync reads an answer of MDSYNC_RESYNC_KEYS rows as maybe cut. */
+typedef char mdsync_resync_keys_is_the_row_cap[(MDSYNC_RESYNC_KEYS == MDSYNC_MAX_ROWS) ? 1 : -1];
 
 /** Largest number of rows (live + tombstone) a pull reply's row walk
  * VISITS for one account, before stopping outright (fix round 1
@@ -1039,6 +1097,8 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
  * @param[in] st @a link's per-link state, already allocated by the
  *            caller (mdsync_link_state(link)).
  */
+static void mdsync_resync_next(struct Client *link, struct MdSyncLink *st);
+
 static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
 {
   const char *batch[16];
@@ -1046,7 +1106,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
   int n = 0;
   unsigned int i;
 
-  if (st->eob_queue_next >= st->eob_queue_count) {
+  if (st->eob_queue && st->eob_queue_next >= st->eob_queue_count) {
     /* Reached only once a real sweep's queue (always built with at
      * least one entry -- mdsync_link_eob never starts one with zero)
      * has fully drained, so eob_queue_count here is never 0. */
@@ -1057,7 +1117,13 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
     st->eob_queue = NULL;
     st->eob_queue_count = 0;
     st->eob_queue_next = 0;
+  }
+  if (!st->eob_queue) {
+    /* The attached accounts are done (or there were none): a stale-data
+     * resync with this link takes the same one-request turn next. */
     st->eob_outstanding_seq = 0;
+    if (st->resync && st->resync_sweeping)
+      mdsync_resync_next(link, st);
     return;
   }
 
@@ -1150,14 +1216,20 @@ void mdsync_link_eob(struct Client *link)
   }
   total = a_count + r_count;
 
-  if (total == 0) {
-    MyFree(dedup);
-    return;
-  }
-
   st = mdsync_link_state(link);
   if (!st) {
     MyFree(dedup);
+    return;
+  }
+  /* A stale-data resync pending with this link sweeps after the attached
+   * accounts (mdsync_eob_send_next), in the same turn. */
+  if (st->resync)
+    st->resync_sweeping = 1;
+
+  if (total == 0) {
+    MyFree(dedup);
+    if (st->resync && !st->eob_outstanding_seq)
+      mdsync_eob_send_next(link, st);
     return;
   }
 
@@ -1220,6 +1292,8 @@ void mdsync_link_eob(struct Client *link)
   mdsync_eob_send_next(link, st);
 }
 
+static void mdsync_resync_apply(struct Client *link, struct MdSyncLink *st);
+
 void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 {
   struct Server *serv;
@@ -1244,5 +1318,262 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
   }
 
   st->eob_outstanding_seq = 0;
+  if (st->resync && st->resync_n > 0)
+    mdsync_resync_apply(link, st);
   mdsync_eob_send_next(link, st);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* The stale-data resync: begin, the sweep, per-account replace, end   */
+/* ------------------------------------------------------------------ */
+
+/** "<folded account>\0<folded key>" into @a buf: the answer set's entry.
+ * @return its length, or 0 when it does not fit. */
+static size_t mdsync_resync_pair(char *buf, size_t sz, const char *folded_account,
+                                 const char *key)
+{
+  size_t alen = strlen(folded_account), klen = strlen(key);
+
+  if (alen + 1 + klen > sz)
+    return 0;
+  memcpy(buf, folded_account, alen);
+  buf[alen] = '\0';
+  db_casefold_bytes(buf + alen + 1, key, klen);
+  return alen + 1 + klen;
+}
+
+int mdsync_resync_begin(struct Client *link)
+{
+  struct MdSyncLink *st;
+
+  if (!link || !IsIRCv3Aware(link) || !metadata_lmdb_is_available())
+    return -1;
+  st = mdsync_link_state(link);
+  if (!st)
+    return -1;
+  if (st->resync)
+    return 0;
+  st->resync_batch = (struct MdSyncResyncAccount *)
+    MyMalloc(MDSYNC_RESYNC_BATCH * sizeof(struct MdSyncResyncAccount));
+  if (!st->resync_batch)
+    return -1;
+  st->resync = 1;
+  st->resync_sweeping = 0;
+  st->resync_after[0] = '\0';
+  st->resync_accounts = st->resync_held = 0;
+  st->resync_replaced = st->resync_kept = 0;
+  st->resync_n = 0;
+  mdsync_resync_links++;
+  return 0;
+}
+
+/** Tell STATS stale how far the sweep with @a link is. */
+static void mdsync_resync_report(struct Client *link, struct MdSyncLink *st)
+{
+  char text[200];
+
+  snprintf(text, sizeof(text),
+           "with %s: %u accounts asked, %u held by it, %u rows removed, "
+           "%u accounts kept whole%s",
+           cli_name(link), st->resync_accounts, st->resync_held,
+           st->resync_replaced, st->resync_kept,
+           st->resync_sweeping ? "" : " (waiting for its end of burst)");
+  stale_marks_resync_progress(STALE_STORE_METADATA, text);
+}
+
+static void mdsync_resync_end(struct Client *link, struct MdSyncLink *st,
+                              enum stale_resync_outcome outcome)
+{
+  mdsync_resync_report(link, st);
+  MyFree(st->resync_batch);
+  st->resync_batch = NULL;
+  strset_free(&st->resync_keys);
+  st->resync = 0;
+  st->resync_sweeping = 0;
+  st->resync_n = 0;
+  if (mdsync_resync_links)
+    mdsync_resync_links--;
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "metadata: stale-data resync with %C ended (%s): %u accounts, "
+            "%u held by it, %u rows removed, %u kept whole", link,
+            outcome == STALE_RESYNC_DONE ? "done"
+            : outcome == STALE_RESYNC_NOTHING ? "it held no account data"
+            : "link lost", st->resync_accounts, st->resync_held,
+            st->resync_replaced, st->resync_kept);
+  stale_marks_resync_end(STALE_STORE_METADATA, link, outcome);
+}
+
+/** Ask @a link about the store's next MDSYNC_RESYNC_BATCH accounts, or,
+ * with none left, end the resync.  Costs two seeks per account listed
+ * (metadata_accounts_after()). */
+static void mdsync_resync_next(struct Client *link, struct MdSyncLink *st)
+{
+  char names[MDSYNC_RESYNC_BATCH][ACCOUNTLEN + 1];
+  const char *batch[MDSYNC_RESYNC_BATCH];
+  int n, i;
+
+  n = metadata_accounts_after(st->resync_after, names, MDSYNC_RESYNC_BATCH);
+  if (n <= 0) {
+    mdsync_resync_end(link, st, stale_resync_outcome(st->resync_accounts,
+                                                     st->resync_held));
+    return;
+  }
+  strset_free(&st->resync_keys);
+  for (i = 0; i < n; i++) {
+    struct MdSyncResyncAccount *ra = &st->resync_batch[i];
+
+    memset(ra, 0, sizeof(*ra));
+    ircd_strncpy(ra->account, names[i], sizeof(ra->account));
+    batch[i] = ra->account;
+  }
+  st->resync_n = n;
+  ircd_strncpy(st->resync_after, names[n - 1], sizeof(st->resync_after));
+  st->resync_accounts += (unsigned int)n;
+
+  st->eob_seq_next++;
+  if (st->eob_seq_next == 0)
+    st->eob_seq_next = 1;
+  st->eob_outstanding_seq = st->eob_seq_next;
+  mdsync_send_pull(link, st->eob_outstanding_seq, 'R', batch, n);
+  mdsync_resync_report(link, st);
+}
+
+void mdsync_resync_note_row(struct Client *link, const char *account,
+                            const char *key)
+{
+  struct MdSyncLink *st;
+  char folded[ACCOUNTLEN + 1];
+  int i;
+
+  if (!link || !cli_serv(link) || !account || !key)
+    return;
+  st = cli_serv(link)->mdsync;
+  if (!st || !st->resync || st->resync_n <= 0)
+    return;
+  mdsync_pull_key(folded, account);
+  for (i = 0; i < st->resync_n; i++) {
+    struct MdSyncResyncAccount *ra = &st->resync_batch[i];
+
+    char pair[ACCOUNTLEN + 2 + 160];
+    size_t plen;
+
+    if (strcmp(ra->account, folded))
+      continue;
+    /* Past an uncut answer's size the account is kept whole: no more
+     * keys need keeping. */
+    if (++ra->rows <= MDSYNC_RESYNC_KEYS
+        && (plen = mdsync_resync_pair(pair, sizeof(pair), ra->account, key)) > 0
+        && strset_add(&st->resync_keys, pair, plen) != 0)
+      ra->rows = MDSYNC_RESYNC_KEYS;   /* out of memory: keep it whole */
+    return;
+  }
+}
+
+/** One local row the replace removes. */
+struct mdsync_resync_cand {
+  char key[160];
+  int tombstone;
+  int vis;
+};
+
+/** The walk of one account's own rows: which go, and whether the walk
+ * saw them all and they fit an uncut answer. */
+struct mdsync_resync_walk {
+  const struct MdSyncResyncAccount *ra;
+  const struct strset *keys;           /**< what the answer held */
+  time_t mark;
+  int visited;
+  int replicable;
+  int complete;
+  int ncand;
+  struct mdsync_resync_cand cand[MDSYNC_RESYNC_KEYS];
+};
+
+static int mdsync_resync_walk_cb(const char *key, const struct md_version *v,
+                                 void *arg)
+{
+  struct mdsync_resync_walk *w = (struct mdsync_resync_walk *)arg;
+  int repl = md_key_replicable(key), in_answer;
+  char pair[ACCOUNTLEN + 2 + 160];
+  size_t plen;
+
+  if (++w->visited > MDSYNC_MAX_VISIT) {
+    w->complete = 0;
+    return 1;
+  }
+  if (!repl)
+    return 0;
+  if (++w->replicable > MDSYNC_RESYNC_KEYS)
+    return 1;   /* more than an uncut answer carries: kept whole */
+  plen = mdsync_resync_pair(pair, sizeof(pair), w->ra->account, key);
+  /* A key too long to compare is taken as held: kept. */
+  in_answer = !plen || strset_has(w->keys, pair, plen);
+  if (stale_replace_row(v->st.ms, w->mark, repl, in_answer)
+      && w->ncand < MDSYNC_RESYNC_KEYS && strlen(key) < sizeof(w->cand[0].key)) {
+    struct mdsync_resync_cand *c = &w->cand[w->ncand++];
+
+    ircd_strncpy(c->key, key, sizeof(c->key));
+    c->tombstone = v->tombstone;
+    c->vis = v->vis;
+  }
+  return 0;
+}
+
+/** The answer to the outstanding batch is whole ("MD . seq"): replace each
+ * account it held rows for (stale_replace_account(): never one whose
+ * answer may have been cut, or whose own rows were not all seen or are
+ * more than an uncut answer carries -- erring toward keeping stale rows,
+ * never toward deleting a row the peer still holds).  A replaced account
+ * loses its pre-absence rows the answer did not hold, outright (no
+ * tombstone: not a deletion to tell another server of); a live one is
+ * dropped from attached users' memory and its subscribers told, as a
+ * delete is.  Rows in the answer were merged as they arrived.  Bounded as
+ * the pull answer that preceded it: at most MDSYNC_RESYNC_BATCH accounts
+ * of at most MDSYNC_MAX_VISIT rows each. */
+static void mdsync_resync_apply(struct Client *link, struct MdSyncLink *st)
+{
+  struct mdsync_resync_walk *w;
+  time_t mark = mdsync_resync_mark();
+  int i, j;
+
+  w = (struct mdsync_resync_walk *)MyMalloc(sizeof(*w));
+  if (!w) {
+    strset_free(&st->resync_keys);
+    st->resync_n = 0;
+    return;
+  }
+  for (i = 0; i < st->resync_n; i++) {
+    const struct MdSyncResyncAccount *ra = &st->resync_batch[i];
+
+    if (ra->rows <= 0)
+      continue;   /* the peer holds nothing for it: kept */
+    st->resync_held++;
+    memset(w, 0, sizeof(*w));
+    w->ra = ra;
+    w->keys = &st->resync_keys;
+    w->mark = mark;
+    w->complete = 1;
+    if (metadata_account_foreach_version(ra->account, mdsync_resync_walk_cb, w) < 0)
+      w->complete = 0;
+    if (!stale_replace_account(ra->rows, w->replicable, w->complete,
+                               MDSYNC_RESYNC_KEYS)) {
+      st->resync_kept++;
+      continue;
+    }
+    for (j = 0; j < w->ncand; j++) {
+      const struct mdsync_resync_cand *c = &w->cand[j];
+
+      if (metadata_account_forget(ra->account, c->key) != 0)
+        continue;
+      st->resync_replaced++;
+      if (!c->tombstone)
+        metadata_account_apply_memory_ex(ra->account, c->key, NULL, c->vis,
+                                         NULL, NULL, 1);
+    }
+  }
+  MyFree(w);
+  strset_free(&st->resync_keys);
+  st->resync_n = 0;
+  mdsync_resync_report(link, st);
 }

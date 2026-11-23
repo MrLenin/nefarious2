@@ -164,4 +164,38 @@ extern int stale_should_resync(const struct stale_marks *m, time_t now,
  * before the boundary's whole second. */
 extern int stale_row_pre_absence(uint64_t stamp_ms, time_t stale_mark);
 
+/* ------------------------------------------------------------------ */
+/* Per-account replace (the metadata resync)                           */
+/* ------------------------------------------------------------------ */
+
+/** Does a suspect store replace an account's rows with a current peer's?
+ * Only when the peer's answer held something for it (@a answer_rows > 0),
+ * fewer than @a cap rows (an answer is cut at @a cap with no mark, so one
+ * that reached it may be missing rows the peer holds), and this store's
+ * own replicable rows were all seen (@a local_complete) and are no more
+ * than @a cap.  Otherwise everything is kept (merge only): this errs
+ * toward keeping stale rows, never toward deleting a row the peer still
+ * holds. */
+extern int stale_replace_account(int answer_rows, int local_rows,
+                                 int local_complete, int cap);
+
+/** In a replaced account, does a row go?  It is replicable, pre-absence
+ * (stale_row_pre_absence(@a stamp_ms, @a stale_mark)) and was not in the
+ * peer's answer. */
+extern int stale_replace_row(uint64_t stamp_ms, time_t stale_mark,
+                             int replicable, int in_answer);
+
+/** How a resync with one peer ended. */
+enum stale_resync_outcome {
+  STALE_RESYNC_DONE,     /**< the store is current: suspect ends */
+  STALE_RESYNC_NOTHING,  /**< the peer showed none of the data: still suspect */
+  STALE_RESYNC_ABORTED   /**< the link went first: still suspect */
+};
+
+/** A sweep that covered @a accounts accounts, @a held of which the peer
+ * answered something for: done, unless the peer held nothing at all for
+ * any of them (then the store stays suspect).  Nothing to ask is done. */
+extern enum stale_resync_outcome stale_resync_outcome(unsigned int accounts,
+                                                      unsigned int held);
+
 #endif /* INCLUDED_stale_h */

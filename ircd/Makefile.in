@@ -249,6 +249,7 @@ IRCD_SRC = \
 	metadata.c \
 	metadata_lww.c \
 	stale.c \
+	strset.c \
 	stale_marks.c \
 	metadata_prereg.c \
 	metadata_sync.c \

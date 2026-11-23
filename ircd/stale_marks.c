@@ -25,8 +25,10 @@
 #include "ircd_log.h"
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
+#include "ircd_string.h"
 #include "list.h"
 #include "metadata.h"
+#include "metadata_sync.h"
 #include "numeric.h"
 #include "send.h"
 #include "struct.h"
@@ -42,21 +44,28 @@ static struct stale_store stores[STALE_STORES];
 
 static const char *const store_names[STALE_STORES] = { "metadata", "webpush" };
 
+/** A store's resync progress, for STATS stale. */
+static char resync_progress[STALE_STORES][200];
+
 /** The last thing a store's state did, for STATS stale, and when. */
-static char last_decision[STALE_STORES][160];
-static time_t last_decision_at[STALE_STORES];
+#define DECISIONS 4   /**< kept per store, the oldest dropped */
+static char last_decision[STALE_STORES][DECISIONS][160];
+static time_t last_decision_at[STALE_STORES][DECISIONS];
+static unsigned int decisions[STALE_STORES];   /**< ever made since load */
 
 /** Record (and log) what store @a id just did. */
 static void decided(enum stale_store_id id, const char *pattern, ...)
 {
   va_list vl;
+  unsigned int slot = decisions[id]++ % DECISIONS;
 
   va_start(vl, pattern);
-  ircd_vsnprintf(0, last_decision[id], sizeof(last_decision[id]), pattern, vl);
+  ircd_vsnprintf(0, last_decision[id][slot], sizeof(last_decision[id][slot]),
+                 pattern, vl);
   va_end(vl);
-  last_decision_at[id] = CurrentTime;
+  last_decision_at[id][slot] = CurrentTime;
   log_write(LS_SYSTEM, L_INFO, 0, "stale: %s store: %s", store_names[id],
-            last_decision[id]);
+            last_decision[id][slot]);
 }
 
 /** Is store @a id open: its feature on, and the store opened? */
@@ -153,7 +162,8 @@ void stale_marks_load(void)
     int rc;
 
     memset(s, 0, sizeof(*s));
-    last_decision[id][0] = '\0';
+    decisions[id] = 0;
+    resync_progress[id][0] = '\0';
     s->open = store_open((enum stale_store_id)id);
     if (!s->open)
       continue;
@@ -218,6 +228,17 @@ void stale_marks_tick(void)
   }
 }
 
+/** Start store @a id's resync with @a peer.  @return 0 when started. */
+static int resync_begin(enum stale_store_id id, struct Client *peer)
+{
+  switch (id) {
+  case STALE_STORE_METADATA:
+    return mdsync_resync_begin(peer);
+  default:
+    return -1;   /* not yet */
+  }
+}
+
 void stale_marks_link_up(struct Client *cptr)
 {
   time_t limit = stale_limit();
@@ -243,9 +264,53 @@ void stale_marks_link_up(struct Client *cptr)
       s->m.linked = CurrentTime;
       row_put((enum stale_store_id)id, 1);
     }
-    if (stale_should_resync(&s->m, CurrentTime, limit, claims, s->resyncing))
-      decided((enum stale_store_id)id, "met %s, which claims C", cli_name(cptr));
+    if (!stale_should_resync(&s->m, CurrentTime, limit, claims, s->resyncing))
+      continue;
+    /* Before the link's burst: from here its pre-absence rows are held
+     * back from that peer until the resync ends. */
+    if (resync_begin((enum stale_store_id)id, cptr) == 0) {
+      s->resyncing = 1;
+      resync_progress[id][0] = '\0';
+      decided((enum stale_store_id)id, "resyncing with %s, which claims C",
+              cli_name(cptr));
+    } else
+      decided((enum stale_store_id)id, "met %s, which claims C, but it cannot "
+              "carry a resync: still suspect", cli_name(cptr));
   }
+}
+
+void stale_marks_resync_end(enum stale_store_id id, struct Client *peer,
+                            enum stale_resync_outcome outcome)
+{
+  struct stale_store *s;
+  const char *name = peer ? cli_name(peer) : "?";
+
+  if ((int)id < 0 || id >= STALE_STORES)
+    return;
+  s = &stores[id];
+  s->resyncing = 0;
+  switch (outcome) {
+  case STALE_RESYNC_DONE:
+    stale_resync_done(&s->m);
+    if (s->open)
+      row_put(id, 1);
+    decided(id, "resynced with %s: current", name);
+    break;
+  case STALE_RESYNC_NOTHING:
+    decided(id, "%s held none of this data: still suspect", name);
+    break;
+  case STALE_RESYNC_ABORTED:
+    decided(id, "the link to %s went before the resync ended: still suspect",
+            name);
+    break;
+  }
+}
+
+void stale_marks_resync_progress(enum stale_store_id id, const char *text)
+{
+  if ((int)id < 0 || id >= STALE_STORES || !text)
+    return;
+  ircd_strncpy(resync_progress[id], text, sizeof(resync_progress[id]));
 }
 
 void stale_marks_link_lost(void)
@@ -308,10 +373,18 @@ void stale_report(struct Client *to, const struct StatDesc *sd, char *param)
                age(a, sizeof(a), s->m.linked), age(b, sizeof(b), s->m.created),
                age(c, sizeof(c), s->m.suspect_since),
                age(d, sizeof(d), s->m.stale_mark));
-    if (last_decision[id][0])
-      send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
-                 "S :    last decision (%s): %s",
-                 age(a, sizeof(a), last_decision_at[id]), last_decision[id]);
+    {
+      /* The last DECISIONS, oldest first. */
+      unsigned int k = decisions[id] > DECISIONS ? decisions[id] - DECISIONS : 0;
+
+      for (; k < decisions[id]; k++)
+        send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "S :    decision (%s): %s",
+                   age(a, sizeof(a), last_decision_at[id][k % DECISIONS]),
+                   last_decision[id][k % DECISIONS]);
+    }
+    if (resync_progress[id][0])
+      send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "S :    resync: %s",
+                 resync_progress[id]);
   }
   if (cli_serv(&me)) {
     struct DLink *lp;
@@ -325,4 +398,5 @@ void stale_report(struct Client *to, const struct StatDesc *sd, char *param)
     }
   }
 }
+
 

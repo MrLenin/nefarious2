@@ -428,6 +428,55 @@ static void a_row_at_or_before_the_boundary_is_pre_absence(void **state)
   assert_false(stale_row_pre_absence(1000, 0));
 }
 
+/* ------------------------------------------------------------------ */
+/* Per-account replace (the metadata resync)                           */
+/* ------------------------------------------------------------------ */
+
+#define CAP 128
+
+/** An account is replaced only when the peer's answer held something for
+ * it, the answer cannot have been cut (fewer rows than the cap), and our
+ * own rows were all seen and fit an uncut answer.  Anything else keeps
+ * everything: errs toward keeping stale rows, never toward deleting a row
+ * the peer still holds. */
+static void an_account_is_replaced_only_when_the_answer_is_whole(void **state)
+{
+  assert_true(stale_replace_account(1, 5, 1, CAP));
+  assert_true(stale_replace_account(CAP - 1, CAP, 1, CAP));
+  assert_false(stale_replace_account(0, 5, 1, CAP));        /* nothing held */
+  assert_false(stale_replace_account(CAP, 5, 1, CAP));      /* could be cut */
+  assert_false(stale_replace_account(CAP + 3, 5, 1, CAP));
+  assert_false(stale_replace_account(3, CAP + 1, 1, CAP));  /* ours too many */
+  assert_false(stale_replace_account(3, 5, 0, CAP));        /* our walk cut */
+}
+
+/** Within a replaced account, a row goes when it is replicable,
+ * pre-absence and not in the answer. */
+static void a_row_goes_when_pre_absence_and_not_in_the_answer(void **state)
+{
+  const time_t mark = NOW - 20 * DAY;
+  const uint64_t pre = (uint64_t)mark * 1000, post = (uint64_t)NOW * 1000;
+
+  assert_true(stale_replace_row(pre, mark, 1, 0));
+  assert_true(stale_replace_row(0, mark, 1, 0));            /* unstamped */
+  assert_false(stale_replace_row(pre, mark, 1, 1));         /* in the answer */
+  assert_false(stale_replace_row(post, mark, 1, 0));        /* written since */
+  assert_false(stale_replace_row(pre, mark, 0, 0));         /* server-local */
+  assert_false(stale_replace_row(pre, 0, 1, 0));            /* no boundary */
+}
+
+/** A sweep that ends: done when the peer answered something for at least
+ * one account (or there was nothing to ask); still suspect when it held
+ * no account data at all -- a peer that showed none of the data is no
+ * authority for it. */
+static void a_sweep_counts_only_against_a_peer_with_data(void **state)
+{
+  assert_int_equal(stale_resync_outcome(10, 1), STALE_RESYNC_DONE);
+  assert_int_equal(stale_resync_outcome(10, 10), STALE_RESYNC_DONE);
+  assert_int_equal(stale_resync_outcome(0, 0), STALE_RESYNC_DONE);
+  assert_int_equal(stale_resync_outcome(10, 0), STALE_RESYNC_NOTHING);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -452,6 +501,9 @@ int main(void)
     cmocka_unit_test(two_stale_servers_neither_claims),
     cmocka_unit_test(a_new_store_is_not_an_authority),
     cmocka_unit_test(a_row_at_or_before_the_boundary_is_pre_absence),
+    cmocka_unit_test(an_account_is_replaced_only_when_the_answer_is_whole),
+    cmocka_unit_test(a_row_goes_when_pre_absence_and_not_in_the_answer),
+    cmocka_unit_test(a_sweep_counts_only_against_a_peer_with_data),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

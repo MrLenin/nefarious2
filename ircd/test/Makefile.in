@@ -86,7 +86,9 @@ CMOCKA_TESTPROGS = \
 	metadata_lww_cmocka \
 	metadata_prereg_cmocka \
 	metadata_store_cmocka \
+	metadata_resync_cmocka \
 	stale_cmocka \
+	strset_cmocka \
 	stale_marks_cmocka \
 	chathistory_absence_cmocka \
 	bouncer_record_cmocka \
@@ -212,7 +214,9 @@ DEP_SRC = \
 	metadata_lww_cmocka.c \
 	metadata_prereg_cmocka.c \
 	metadata_store_cmocka.c \
+	metadata_resync_cmocka.c \
 	stale_cmocka.c \
+	strset_cmocka.c \
 	stale_marks_cmocka.c \
 	chathistory_absence_cmocka.c \
 	bouncer_record_cmocka.c \
@@ -1482,6 +1486,25 @@ STALE_MARKS_CMOCKA_OBJS = stale_marks_cmocka.o ../stale_marks.o ../stale.o \
 	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
 stale_marks_cmocka: $(STALE_MARKS_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(STALE_MARKS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# metadata_resync tests - the stale-data resync of a suspect metadata
+# store with a current peer: withholding, the sweep, per-account replace,
+# on the REAL ../metadata_sync.o and ../metadata.o over the in-memory
+# storage fake (db_env_open wrapped, as metadata_store does)
+METADATA_RESYNC_CMOCKA_OBJS = metadata_resync_cmocka.o ../metadata_sync.o \
+	../metadata.o ../metadata_lww.o ../metadata_prereg.o ../db_casefold.o \
+	../ircd_compress.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o \
+	../stale.o ../strset.o fake_db.o
+metadata_resync_cmocka: $(METADATA_RESYNC_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=db_env_open $(METADATA_RESYNC_CMOCKA_OBJS) $(CMOCKA_LIBS) $(ZSTD_LIBS)
+
+# strset tests - the exact string set; the module is pure
+strset_test.o: ../strset.c ../../include/strset.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../strset.c
+
+STRSET_CMOCKA_OBJS = strset_cmocka.o strset_test.o
+strset_cmocka: $(STRSET_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(STRSET_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # bouncer_record tests - the record decoder calls nothing in the ircd
 bouncer_record_test.o: ../bouncer_record.c ../../include/bouncer_record.h ../../include/bouncer_session.h
