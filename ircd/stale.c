@@ -151,7 +151,9 @@ int stale_row_pre_absence(uint64_t stamp_ms, time_t stale_mark)
 {
   if (stale_mark <= 0)
     return 0;
-  return stamp_ms <= (uint64_t)stale_mark * 1000ULL + 999ULL;
+  /* In whole seconds: the boundary times 1000 could pass 64 bits and
+   * wrap, and make a stamp after it read as before it. */
+  return stamp_ms / 1000ULL <= (uint64_t)stale_mark;
 }
 
 /* ------------------------------------------------------------------ */

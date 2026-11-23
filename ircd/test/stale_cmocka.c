@@ -433,6 +433,12 @@ static void a_row_at_or_before_the_boundary_is_pre_absence(void **state)
   /* No boundary (not suspect): nothing is pre-absence. */
   assert_false(stale_row_pre_absence(0, 0));
   assert_false(stale_row_pre_absence(1000, 0));
+  /* No wrap: a boundary whose ms count passes 64 bits still has every
+   * real stamp before it, and the largest stamp is after any boundary. */
+  assert_true(stale_row_pre_absence((uint64_t)NOW * 1000,
+                                    (time_t)18446744073709552LL));
+  assert_false(stale_row_pre_absence(UINT64_MAX, mark));
+  assert_true(stale_row_pre_absence(UINT64_MAX, (time_t)INT64_MAX));
 }
 
 /* ------------------------------------------------------------------ */

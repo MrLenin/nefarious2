@@ -76,9 +76,18 @@ static time_t mark(void)
   return s ? s->m.stale_mark : 0;
 }
 
+/** Was a subscription armed at @a armed (unix seconds; 0: never stamped)
+ * at or before the boundary (stale_row_pre_absence(), in seconds)?  The
+ * arming time may be a peer's, anything at all: it is compared, never
+ * multiplied (a product could wrap and make a late one read as early),
+ * and a negative one is out of range, never pre-absence. */
 static int pre_absence(long long armed)
 {
-  return stale_row_pre_absence(armed > 0 ? (uint64_t)armed * 1000ULL : 0, mark());
+  time_t m = mark();
+
+  if (m <= 0 || armed < 0)
+    return 0;
+  return (unsigned long long)armed <= (unsigned long long)m;
 }
 
 static void progress(void)

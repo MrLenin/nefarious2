@@ -264,6 +264,25 @@ static void a_link_lost_before_its_end_of_burst_aborts(void **state)
   assert_int_equal(webpush_resync_begin(&other), 0);    /* free again */
 }
 
+/** An arming time far out of range (a peer's, stored as it came) is never
+ * pre-absence: not removable, not withheld.  This one times 1000 wraps
+ * a 64-bit product to 384 ms. */
+#define WRAPS 18446744073709552LL
+
+static void an_arming_time_out_of_range_is_never_pre_absence(void **state)
+{
+  sub("alice", "https://p/e1", PRE);     /* in the burst: stays */
+  sub("alice", "https://p/e5", WRAPS);   /* not in it, but not pre-absence */
+  assert_int_equal(webpush_resync_begin(&peer), 0);
+  assert_false(webpush_resync_withheld(&peer, WRAPS));
+  assert_false(webpush_resync_withheld(&peer, -5));
+  assert_false(webpush_resync_withholding(WRAPS));
+  webpush_resync_note(&peer, "alice", "https://p/e1");
+  webpush_resync_eob(&peer);
+  assert_true(has("alice", "https://p/e1"));
+  assert_true(has("alice", "https://p/e5"));
+}
+
 /* ------------------------------------------------------------------ */
 /* Exact membership: a delete never rests on a hash                    */
 /* ------------------------------------------------------------------ */
@@ -315,6 +334,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_burst_replaces_per_account, setup, teardown),
     cmocka_unit_test_setup_teardown(an_empty_burst_is_no_authority, setup, teardown),
     cmocka_unit_test_setup_teardown(a_link_lost_before_its_end_of_burst_aborts, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_arming_time_out_of_range_is_never_pre_absence, setup, teardown),
     cmocka_unit_test_setup_teardown(colliding_account_names_are_told_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(keys_in_one_bucket_are_told_apart, setup, teardown),
   };
