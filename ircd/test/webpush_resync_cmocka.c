@@ -133,6 +133,7 @@ static int has(const char *account, const char *endpoint)
 
 static struct Client peer, other;
 static struct Server peer_serv, other_serv;
+static char subs_ep[64];
 
 static void fake_link(struct Client *c, struct Server *s, const char *name)
 {
@@ -283,6 +284,48 @@ static void an_arming_time_out_of_range_is_never_pre_absence(void **state)
   assert_true(has("alice", "https://p/e5"));
 }
 
+/** The peer's burst names @a n distinct (account, endpoint) pairs in
+ * all, alice's https://p/e1 among them. */
+static void burst_of(unsigned int n)
+{
+  char account[32];
+  unsigned int i;
+
+  webpush_resync_note(&peer, "alice", "https://p/e1");
+  for (i = 1; i < n; i++) {
+    snprintf(account, sizeof(account), "u%u", i / 30);
+    snprintf(subs_ep, sizeof(subs_ep), "https://p/x%u", i % 30);
+    webpush_resync_note(&peer, account, subs_ep);
+  }
+  /* Lines seen again add nothing. */
+  webpush_resync_note(&peer, "alice", "https://p/e1");
+  webpush_resync_note(&peer, "u0", "https://p/x1");
+}
+
+/** A burst up to WEBPUSH_RESYNC_MAX_SUBS pairs is kept whole and acted
+ * on. */
+static void a_burst_at_the_cap_is_kept(void **state)
+{
+  sub("alice", "https://p/e2", PRE);
+  assert_int_equal(webpush_resync_begin(&peer), 0);
+  burst_of(WEBPUSH_RESYNC_MAX_SUBS);
+  webpush_resync_eob(&peer);
+  assert_false(has("alice", "https://p/e2"));
+  assert_int_equal(outcome, STALE_RESYNC_DONE);
+}
+
+/** One pair more: nothing is removed, and the store stays suspect. */
+static void a_burst_past_the_cap_removes_nothing(void **state)
+{
+  sub("alice", "https://p/e2", PRE);
+  assert_int_equal(webpush_resync_begin(&peer), 0);
+  burst_of(WEBPUSH_RESYNC_MAX_SUBS + 1);
+  webpush_resync_eob(&peer);
+  assert_true(has("alice", "https://p/e2"));
+  assert_int_equal(ended, 1);
+  assert_int_equal(outcome, STALE_RESYNC_NOTHING);
+}
+
 /* ------------------------------------------------------------------ */
 /* Exact membership: a delete never rests on a hash                    */
 /* ------------------------------------------------------------------ */
@@ -335,6 +378,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(an_empty_burst_is_no_authority, setup, teardown),
     cmocka_unit_test_setup_teardown(a_link_lost_before_its_end_of_burst_aborts, setup, teardown),
     cmocka_unit_test_setup_teardown(an_arming_time_out_of_range_is_never_pre_absence, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_burst_at_the_cap_is_kept, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_burst_past_the_cap_removes_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(colliding_account_names_are_told_apart, setup, teardown),
     cmocka_unit_test_setup_teardown(keys_in_one_bucket_are_told_apart, setup, teardown),
   };

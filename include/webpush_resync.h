@@ -30,6 +30,14 @@
 
 struct Client;
 
+/** The most (account, endpoint) pairs a resync keeps from the peer's
+ * burst: the default per-account registration limit
+ * (WEBPUSH_MAX_REGISTRATIONS, 30) times 2048 accounts -- under 40 MB
+ * with every endpoint at its longest.  A burst with more removes nothing
+ * and leaves the store suspect, as one that could not be kept for want
+ * of memory does. */
+#define WEBPUSH_RESYNC_MAX_SUBS (30 * 2048)
+
 /** Start the resync with @a link (stale_marks_link_up(), before our burst).
  * @return 0 when started, -1 when @a link cannot carry it (not IRCv3-aware,
  *   no store) or one is already under way. */

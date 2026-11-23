@@ -43,7 +43,9 @@ static struct {
   struct strset subs;           /**< "<folded account>\0<endpoint>" */
   unsigned int burst;           /**< burst lines seen */
   unsigned int removed;         /**< subscriptions removed */
-  int short_of_memory;          /**< a burst line could not be kept */
+  int incomplete;               /**< a burst line could not be kept (out
+                                 *   of memory, or past
+                                 *   WEBPUSH_RESYNC_MAX_SUBS pairs) */
 } rs;
 
 /** "<account folded to ASCII lower case>[\0<endpoint>]" into @a buf.
@@ -109,8 +111,9 @@ static void end(enum stale_resync_outcome outcome)
             "WEBPUSH: stale-data resync with %s ended (%s): %u burst "
             "subscriptions, %u removed", cli_name(link),
             outcome == STALE_RESYNC_DONE ? "done"
-            : outcome == STALE_RESYNC_NOTHING ? "its burst was empty"
-            : "link lost", rs.burst, rs.removed);
+            : outcome != STALE_RESYNC_NOTHING ? "link lost"
+            : rs.incomplete ? "its burst could not be kept whole"
+            : "its burst was empty", rs.burst, rs.removed);
   strset_free(&rs.accounts);
   strset_free(&rs.subs);
   rs.link = NULL;
@@ -139,22 +142,40 @@ int webpush_resync_withholding(long long armed)
   return rs.link && pre_absence(armed);
 }
 
+/** A burst line could not be kept: the end of burst removes nothing (never
+ * a removal for want of memory or room), and what was kept goes now. */
+static void incomplete(void)
+{
+  rs.incomplete = 1;
+  strset_free(&rs.accounts);
+  strset_free(&rs.subs);
+}
+
 void webpush_resync_note(struct Client *from, const char *account,
                          const char *endpoint)
 {
-  char k[600];
-  size_t klen;
+  char k[600], p[600];
+  size_t klen, plen;
 
   if (!rs.link || from != rs.link || !account || !endpoint)
     return;
   rs.burst++;
-  /* A line that could not be kept: the end of burst removes nothing
-   * (never a removal for want of memory). */
+  if (rs.incomplete)
+    return;
   if ((klen = sub_key(k, sizeof(k), account, NULL)) == 0
+      || (plen = sub_key(p, sizeof(p), account, endpoint)) == 0) {
+    incomplete();
+    return;
+  }
+  /* A pair seen already adds nothing; a new one past the bound is a burst
+   * too large to keep.  Every account kept came with a pair, so the
+   * accounts are bounded too. */
+  if (strset_has(&rs.subs, p, plen))
+    return;
+  if (rs.subs.n >= WEBPUSH_RESYNC_MAX_SUBS
       || strset_add(&rs.accounts, k, klen) != 0
-      || (klen = sub_key(k, sizeof(k), account, endpoint)) == 0
-      || strset_add(&rs.subs, k, klen) != 0)
-    rs.short_of_memory = 1;
+      || strset_add(&rs.subs, p, plen) != 0)
+    incomplete();
 }
 
 /** A local subscription the replace removes. */
@@ -216,7 +237,7 @@ void webpush_resync_eob(struct Client *link)
 
   if (!rs.link || link != rs.link)
     return;
-  if (rs.burst == 0 || rs.short_of_memory) {
+  if (rs.burst == 0 || rs.incomplete) {
     /* It showed none of this data (no authority for it), or not all of
      * its burst could be kept: nothing is removed, still suspect. */
     end(STALE_RESYNC_NOTHING);
