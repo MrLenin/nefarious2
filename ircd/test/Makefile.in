@@ -54,6 +54,7 @@ CMOCKA_TESTPROGS = \
 	history_trim_codec_cmocka \
 	history_trim_cmocka \
 	chathistory_presence_cmocka \
+	chathistory_presence_store_cmocka \
 	chathistory_merge_cmocka \
 	chathistory_recv_cmocka \
 	pm_pair_index_cmocka \
@@ -179,6 +180,7 @@ DEP_SRC = \
 	history_trim_codec_cmocka.c \
 	history_trim_cmocka.c \
 	chathistory_presence_cmocka.c \
+	chathistory_presence_store_cmocka.c \
 	chathistory_merge_cmocka.c \
 	chathistory_recv_cmocka.c \
 	pm_pair_index_cmocka.c \
@@ -451,6 +453,14 @@ history_trim_cmocka: $(HISTORY_TRIM_CMOCKA_OBJS)
 CHATHISTORY_PRESENCE_CMOCKA_OBJS = chathistory_presence_cmocka.o test_stub.o ../chathistory_presence.o ../ircd_alloc.o ../ircd_string.o
 chathistory_presence_cmocka: $(CHATHISTORY_PRESENCE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_PRESENCE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# chathistory_presence_store tests - the presence retention sweep on the
+# REAL ../chathistory_presence.o over the in-memory storage fake (fake_db.o
+# is the whole db_* backend here); db_writebatch_put/del are wrapped so a
+# case can count the record writes one sweep makes.
+CHATHISTORY_PRESENCE_STORE_CMOCKA_OBJS = chathistory_presence_store_cmocka.o test_stub.o ../chathistory_presence.o ../ircd_alloc.o ../ircd_string.o fake_db.o
+chathistory_presence_store_cmocka: $(CHATHISTORY_PRESENCE_STORE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=db_writebatch_put -Wl,--wrap=db_writebatch_del $(CHATHISTORY_PRESENCE_STORE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # chathistory_merge tests - the federated page merge (hm_merge: dedup,
 # tag adoption, same-ms msgid order, trim direction, the heap-content

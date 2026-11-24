@@ -1723,6 +1723,33 @@ void presence_query_filter_close(struct PresenceQueryFilter *pf)
     MyFree(pf);
 }
 
+/** Drop from @a r every closed interval that ended before @a cutoff.
+ * An interval that reaches across the cutoff is still in retention and
+ * is left exactly as recorded.  The cutoff moves with the clock, so a
+ * start pulled up to it would be pulled up again on every later sweep --
+ * and for an account record that is one full fixed-size value written
+ * per row per sweep, for as long as the interval stays in retention
+ * (prod, 2026-11: the bulk of the metadata store's write-ahead log).
+ * A record is the same size whether its oldest start is trimmed or not,
+ * so there is nothing to save by trimming it.
+ * @return 1 if an interval was dropped, 0 if @a r is unchanged. */
+static int record_age_out(struct presence_record *r, int64_t cutoff)
+{
+  uint8_t out = 0, k;
+
+  for (k = 0; k < r->count; k++) {
+    if (r->intervals[k].end < cutoff)
+      continue;   /* wholly older than retention: drop */
+    if (out != k)
+      r->intervals[out] = r->intervals[k];
+    out++;
+  }
+  if (out == r->count)
+    return 0;
+  r->count = out;
+  return 1;
+}
+
 void presence_retention_sweep(void)
 {
   int retention_days = feature_int(FEAT_CHATHISTORY_RETENTION);
@@ -1738,23 +1765,13 @@ void presence_retention_sweep(void)
   cutoff = PRESENCE_TIME_FROM_MS((int64_t)hlc_global()->physical_ms
                                  - (int64_t)retention_days * 86400000LL);
 
-  /* In-memory side first: drop fully-old intervals; truncate straddlers;
-   * delete empty records. */
+  /* In-memory side first: drop fully-old intervals; delete empty
+   * records. */
   for (i = 0; i < PRESENCE_HASH_SIZE; i++) {
     struct presence_session_entry **pp = &session_buckets[i];
     while (*pp) {
       struct presence_session_entry *e = *pp;
-      uint8_t out = 0, k;
-      for (k = 0; k < e->record.count; k++) {
-        if (e->record.intervals[k].end < cutoff)
-          continue;   /* fully older than retention; drop */
-        if (e->record.intervals[k].start < cutoff)
-          e->record.intervals[k].start = cutoff;  /* truncate leading edge */
-        if (out != k)
-          e->record.intervals[out] = e->record.intervals[k];
-        out++;
-      }
-      e->record.count = out;
+      (void)record_age_out(&e->record, cutoff);
       if (e->record.count == 0 && e->record.open_since == 0) {
         *pp = e->hnext;
         MyFree(e);
@@ -1764,10 +1781,12 @@ void presence_retention_sweep(void)
     }
   }
 
-  /* Account-anchored side: iterate the CF, rewrite or delete each row.
-   * Cheap if the CF is small; chathistory's retention sweep runs once
-   * every FEAT_CHATHISTORY_MAINTENANCE_INTERVAL seconds (default 300),
-   * not on the hot path. */
+  /* Account-anchored side: iterate the CF; a row is written only when
+   * an interval was dropped from it (or it was a seconds-era row), and
+   * deleted when nothing is left.  This runs once every
+   * FEAT_CHATHISTORY_MAINTENANCE_INTERVAL seconds (default 300): a row
+   * the sweep did not shorten must not be written, or it is written on
+   * every tick (record_age_out()). */
   if (presence_persistence_ready && presence_cf) {
     struct db_env *env = metadata_get_env();
     struct db_iter *it;
@@ -1791,28 +1810,14 @@ void presence_retention_sweep(void)
         const void *kptr = db_iter_key(it, &klen);
         const void *vptr = db_iter_value(it, &vlen);
         struct presence_record r;
-        uint8_t out = 0, k;
         int changed = 0;
 
         if (vlen == sizeof(r) && kptr && klen > 0) {
           memcpy(&r, vptr, sizeof(r));
           if (record_norm_ms(&r))
             changed = 1;   /* seconds-era row: rewrite in milliseconds */
-          for (k = 0; k < r.count; k++) {
-            if (r.intervals[k].end < cutoff) {
-              changed = 1;
-              continue;
-            }
-            if (r.intervals[k].start < cutoff) {
-              r.intervals[k].start = cutoff;
-              changed = 1;
-            }
-            if (out != k)
-              r.intervals[out] = r.intervals[k];
-            out++;
-          }
-          if (changed)
-            r.count = out;
+          if (record_age_out(&r, cutoff))
+            changed = 1;
           if (r.count == 0 && r.open_since == 0) {
             db_writebatch_del(wb, presence_cf, kptr, klen);
             deleted++;

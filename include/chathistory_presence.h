@@ -182,10 +182,10 @@ extern void presence_on_channel_rename(struct Channel *chptr,
                                        const char *oldname);
 
 /** Sweep presence records: prune intervals fully older than the
- * configured chathistory retention; truncate the leading edge of any
- * interval that straddles the retention boundary.  Drops in-memory
- * records that become empty.  Intended to be called from the
- * existing chathistory maintenance timer. */
+ * configured chathistory retention.  An interval that reaches across the
+ * retention boundary is left as recorded, and a record the sweep did not
+ * shorten is not written.  Drops records that become empty.  Called from
+ * the chathistory maintenance timer. */
 extern void presence_retention_sweep(void);
 
 /** Filter a chathistory result list down to messages @a requestor was
