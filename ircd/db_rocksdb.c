@@ -82,6 +82,9 @@ struct db_env {
   /* db_env_opts.deletion_heavy_cfs, copied: CFs created later get it too. */
   char          **del_cfs;          /* NULL-terminated, or NULL */
   size_t          del_window, del_trigger;
+  /* db_env_opts.write_buffer_bytes (0 = RocksDB's default): the memtable
+   * size is a column-family option, so CFs created later need it too. */
+  size_t          write_buffer_bytes;
 };
 
 struct db_snapshot {
@@ -239,10 +242,14 @@ static int name_listed(const char *const *list, const char *name)
   return 0;
 }
 
-/** Column-family options for CF @a name: compression, and the
- * deletion-triggered compaction marker when @a name is in @a heavy
- * (db_env_opts.deletion_heavy_cfs; @a window / @a trigger 0 = 4096 / half). */
-static rocksdb_options_t *make_cf_options(int compress, const char *name,
+/** Column-family options for CF @a name: compression, the memtable size
+ * (@a write_buffer, db_env_opts.write_buffer_bytes; 0 = RocksDB's default),
+ * and the deletion-triggered compaction marker when @a name is in @a heavy
+ * (db_env_opts.deletion_heavy_cfs; @a window / @a trigger 0 = 4096 / half).
+ * The memtable size has to be set here: RocksDB reads it from each column
+ * family's own options, never from the options the database opened with. */
+static rocksdb_options_t *make_cf_options(int compress, size_t write_buffer,
+                                          const char *name,
                                           const char *const *heavy,
                                           size_t window, size_t trigger)
 {
@@ -251,6 +258,8 @@ static rocksdb_options_t *make_cf_options(int compress, const char *name,
     return NULL;
   if (compress)
     rocksdb_options_set_compression(o, rocksdb_zstd_compression);
+  if (write_buffer)
+    rocksdb_options_set_write_buffer_size(o, write_buffer);
   if (name_listed(heavy, name)) {
     if (!window)
       window = 4096;
@@ -337,8 +346,9 @@ int db_env_open(const char *path,
   env->db_opts = rocksdb_options_create();
   rocksdb_options_set_create_if_missing(env->db_opts, 1);
   rocksdb_options_set_create_missing_column_families(env->db_opts, 1);
-  if (opts && opts->write_buffer_bytes)
-    rocksdb_options_set_write_buffer_size(env->db_opts, opts->write_buffer_bytes);
+  /* Per column family (make_cf_options()); kept for the ones created
+   * after the open. */
+  env->write_buffer_bytes = opts ? opts->write_buffer_bytes : 0;
   if (opts && opts->random_access)
     rocksdb_options_set_advise_random_on_open(env->db_opts, 1);
   if (opts && opts->max_total_wal_bytes)
@@ -416,7 +426,8 @@ int db_env_open(const char *path,
     if (existing_count > 0) {
       for (i = 0; i < existing_count; i++) {
         cf_names[i] = existing_names[i];
-        cf_opts[i]  = make_cf_options(opts && opts->compress, cf_names[i],
+        cf_opts[i]  = make_cf_options(opts && opts->compress,
+                                      env->write_buffer_bytes, cf_names[i],
                                       opts ? opts->deletion_heavy_cfs : NULL,
                                       opts ? opts->deletion_window : 0,
                                       opts ? opts->deletion_trigger : 0);
@@ -424,7 +435,8 @@ int db_env_open(const char *path,
     } else {
       /* Fresh DB: open with just "default". */
       cf_names[0] = "default";
-      cf_opts[0]  = make_cf_options(opts && opts->compress, cf_names[0],
+      cf_opts[0]  = make_cf_options(opts && opts->compress,
+                                    env->write_buffer_bytes, cf_names[0],
                                     opts ? opts->deletion_heavy_cfs : NULL,
                                     opts ? opts->deletion_window : 0,
                                     opts ? opts->deletion_trigger : 0);
@@ -718,7 +730,8 @@ int db_cf_open(struct db_env *env,
   /* Otherwise create.  RocksDB errors if the CF already exists; the
    * env_find_cf check above protects against that for handles we
    * already track. */
-  cf_opts = make_cf_options(opts && opts->compress, want,
+  cf_opts = make_cf_options(opts && opts->compress,
+                            env->write_buffer_bytes, want,
                             (const char *const *)env->del_cfs,
                             env->del_window, env->del_trigger);
   if (!cf_opts)

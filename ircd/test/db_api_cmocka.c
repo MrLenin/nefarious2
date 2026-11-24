@@ -622,6 +622,71 @@ static void test_deletion_heavy_cfs_open(void **state)
   assert_int_equal(db_get(env, cf, B("keep"), NULL, &v), DB_OK);
   db_val_free(&v);
 }
+
+/** Count the column families in the env's newest OPTIONS file, and how
+ * many of them carry write_buffer_size=@a want.  RocksDB writes that file
+ * at open and after each column family is created: it is what the engine
+ * runs with, not what we asked for. */
+static void options_write_buffers(size_t want, int *cfs, int *matching)
+{
+  DIR *d = opendir(g_tmpdir);
+  struct dirent *e;
+  unsigned long best = 0, n;
+  char path[512], line[512], wantline[64];
+  FILE *f;
+  int have = 0;
+
+  *cfs = *matching = 0;
+  assert_non_null(d);
+  while ((e = readdir(d)) != NULL)
+    if (!strncmp(e->d_name, "OPTIONS-", 8)
+        && (n = strtoul(e->d_name + 8, NULL, 10)) >= best) {
+      best = n;
+      have = 1;
+    }
+  closedir(d);
+  assert_true(have);
+  snprintf(path, sizeof path, "%s/OPTIONS-%06lu", g_tmpdir, best);
+  f = fopen(path, "r");
+  assert_non_null(f);
+  snprintf(wantline, sizeof wantline, "write_buffer_size=%lu",
+           (unsigned long)want);
+  while (fgets(line, sizeof line, f)) {
+    char *p = line + strspn(line, " \t");
+    p[strcspn(p, "\r\n")] = '\0';
+    if (!strncmp(p, "[CFOptions ", 11))
+      (*cfs)++;
+    else if (!strcmp(p, wantline))
+      (*matching)++;
+  }
+  fclose(f);
+}
+
+/* db_env_opts.write_buffer_bytes is the memtable size of every column
+ * family in the env: the ones that exist when it opens and the ones
+ * db_cf_open creates.  It used to be set on the database options only,
+ * which no column family reads, so every memtable stayed at RocksDB's
+ * 64 MB -- and each write-ahead log file is preallocated to about 1.1x
+ * the memtable (the metadata store asked for 8 MB and got 70 MB logs). */
+static void test_write_buffer_bytes_reaches_every_cf(void **state)
+{
+  struct db_env_opts o;
+  struct db_cf *fresh;
+  int cfs, matching;
+  (void)state;
+
+  memset(&o, 0, sizeof o);
+  o.write_buffer_bytes = 8UL * 1024 * 1024;
+  put(B("keep"));
+  db_env_close(env);                          /* reopened with the option */
+  assert_int_equal(db_env_open(g_tmpdir, &o, 8, &env), DB_OK);
+  assert_int_equal(db_cf_open(env, "test", NULL, &cf), DB_OK);
+  assert_int_equal(db_cf_open(env, "fresh", NULL, &fresh), DB_OK);  /* created */
+
+  options_write_buffers(o.write_buffer_bytes, &cfs, &matching);
+  assert_int_equal(cfs, 3);                   /* default, test, fresh */
+  assert_int_equal(matching, cfs);
+}
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -645,6 +710,7 @@ int main(void)
 #ifdef DB_API_REAL
     cmocka_unit_test_setup_teardown(test_bounded_iter_snapshot, test_setup, test_teardown),
     cmocka_unit_test_setup_teardown(test_deletion_heavy_cfs_open, test_setup, test_teardown),
+    cmocka_unit_test_setup_teardown(test_write_buffer_bytes_reaches_every_cf, test_setup, test_teardown),
 #endif
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
