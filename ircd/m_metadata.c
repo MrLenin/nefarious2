@@ -2937,8 +2937,9 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
 {
   unsigned long seq;
   char scope;
-  char *accounts[16];
-  int n;
+  struct md_pull_item items[MD_PULL_MAX_ACCOUNTS];
+  char *accounts[MD_PULL_MAX_ACCOUNTS];
+  int n, i;
 
   if (!MyConnect(cptr) || sptr != cptr || !IsServer(sptr))
     return 0;
@@ -2968,10 +2969,15 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
     }
   }
 
-  n = md_pull_parse(parc, parv, &seq, &scope, accounts,
-                    (int)(sizeof(accounts) / sizeof(accounts[0])));
+  n = md_pull_parse(parc, parv, &seq, &scope, items,
+                    (int)(sizeof(items) / sizeof(items[0])));
   if (n < 0)
     return 0;
+
+  /* Task B4 makes the answer act on each item's fingerprint or
+   * continuation key; until then every item gets today's answer. */
+  for (i = 0; i < n; i++)
+    accounts[i] = (char *)items[i].account;
 
   mdsync_answer_pull(cptr, seq, scope, accounts, n);
   return 0;
@@ -3400,6 +3406,9 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
 
   if (kind == MD_T_PULL_END)
     return ms_metadata_pull_end(cptr, sptr, parc, parv);
+
+  if (kind == MD_T_PULL_MORE)
+    return 0;   /* "MD +": handled by Task B5; ignored until then */
 
   /* An unclassifiable target (bare sigil, empty, trailing garbage
    * after "?"/".") is simply dropped. */

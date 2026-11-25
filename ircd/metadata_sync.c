@@ -1032,7 +1032,7 @@ static int mdsync_pull_recent(const char *account, char scope)
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
                              char scope, const char * const *accounts, int n)
 {
-  char joined[16 * (ACCOUNTLEN + 1)];
+  char joined[MD_PULL_MAX_ACCOUNTS * (ACCOUNTLEN + 1 + 1 + 17)];
   size_t len = 0;
   int i;
 
@@ -1040,16 +1040,20 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
     return;
 
   for (i = 0; i < n; i++) {
+    static const char fp0[] = "=0.0000000000000000";
     size_t alen = strlen(accounts[i]);
     size_t sep = (i > 0) ? 1 : 0;
 
-    if (len + sep + alen >= sizeof(joined))
-      break;   /* unreachable in practice: callers cap at 16 names of
+    if (len + sep + alen + sizeof(fp0) >= sizeof(joined))
+      break;   /* unreachable in practice: callers cap at 8 names of
                 * at most ACCOUNTLEN bytes each */
     if (sep)
       joined[len++] = ',';
     memcpy(joined + len, accounts[i], alen);
     len += alen;
+    /* Task B4 sends the real fingerprint; "nothing held" until then. */
+    memcpy(joined + len, fp0, sizeof(fp0) - 1);
+    len += sizeof(fp0) - 1;
   }
   joined[len] = '\0';
 
@@ -1161,7 +1165,7 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
  */
 static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
 {
-  const char *batch[16];
+  const char *batch[MD_PULL_MAX_ACCOUNTS];
   char scope;
   int n = 0;
   unsigned int i;
@@ -1183,7 +1187,8 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
 
   scope = st->eob_queue[st->eob_queue_next].scope;
   for (i = st->eob_queue_next;
-       i < st->eob_queue_count && n < 16 && st->eob_queue[i].scope == scope;
+       i < st->eob_queue_count && n < MD_PULL_MAX_ACCOUNTS &&
+       st->eob_queue[i].scope == scope;
        i++)
     batch[n++] = st->eob_queue[i].account;
 

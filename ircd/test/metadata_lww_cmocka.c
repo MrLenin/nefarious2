@@ -659,115 +659,203 @@ static void test_stamp_parse_rejects_over_bufsize(void **state)
   assert_true(md_clock_encode(clk, sizeof(clk), &s, 0) == 32);
 }
 
-static void test_pull_parse_ok(void **state)
+/* Run md_pull_parse over a copy of @a names with seq/scope text given. */
+static int pp(const char *seqs, const char *scopes, const char *names,
+              struct md_pull_item *items, int max, unsigned long *seq,
+              char *scope)
 {
-  char cmd[] = "MD", tgt[] = "?", seqs[] = "7", scope_s[] = "A";
-  char names[] = "acct1,acct2";
+  static char sb[32], scb[8], nb[256];
+  char cmd[] = "MD", tgt[] = "?";
   char *parv[5];
-  char *accounts[16];
-  unsigned long seq;
-  char scope;
-  int n;
 
+  strncpy(sb, seqs, sizeof(sb) - 1);
+  strncpy(scb, scopes, sizeof(scb) - 1);
+  strncpy(nb, names, sizeof(nb) - 1);
+  sb[sizeof(sb) - 1] = scb[sizeof(scb) - 1] = nb[sizeof(nb) - 1] = '\0';
+  parv[0] = cmd; parv[1] = tgt; parv[2] = sb; parv[3] = scb; parv[4] = nb;
+  return md_pull_parse(5, parv, seq, scope, items, max);
+}
+
+static void test_pull_parse_fp_items(void **state)
+{
+  struct md_pull_item it[8];
+  unsigned long seq = 0;
+  char scope = 0;
+  int n;
   (void)state;
 
-  parv[0] = cmd;
-  parv[1] = tgt;
-  parv[2] = seqs;
-  parv[3] = scope_s;
-  parv[4] = names;
-
-  n = md_pull_parse(5, parv, &seq, &scope, accounts, 16);
+  n = pp("7", "A", "a1=2.bcff924e82b14471,a2=0.0000000000000000", it, 8,
+         &seq, &scope);
   assert_int_equal(n, 2);
   assert_true(seq == 7);
   assert_int_equal(scope, 'A');
-  assert_string_equal(accounts[0], "acct1");
-  assert_string_equal(accounts[1], "acct2");
+  assert_string_equal(it[0].account, "a1");
+  assert_null(it[0].after);
+  assert_int_equal(it[0].fp.rows, 2);
+  assert_true(it[0].fp.sum == 0xbcff924e82b14471ULL);
+  assert_int_equal(it[0].fp.unknown, 0);
+  assert_string_equal(it[1].account, "a2");
+  assert_null(it[1].after);
+  assert_int_equal(it[1].fp.rows, 0);
+  assert_true(it[1].fp.sum == 0);
+
+  /* 8 items and a 15-byte account are the limits and are accepted */
+  n = pp("1", "R",
+         "a=0.0000000000000000,b=0.0000000000000000,c=0.0000000000000000,"
+         "d=0.0000000000000000,e=0.0000000000000000,f=0.0000000000000000,"
+         "g=0.0000000000000000,aaaaaaaaaaaaaaa=0.0000000000000000",
+         it, 8, &seq, &scope);
+  assert_int_equal(n, 8);
+  assert_string_equal(it[7].account, "aaaaaaaaaaaaaaa");
+}
+
+static void test_pull_parse_continue(void **state)
+{
+  struct md_pull_item it[8];
+  unsigned long seq = 0;
+  char scope = 0;
+  (void)state;
+
+  assert_int_equal(1, pp("9", "R", "a1=+seance/s127", it, 8, &seq, &scope));
+  assert_true(seq == 9);
+  assert_int_equal(scope, 'R');
+  assert_string_equal(it[0].account, "a1");
+  assert_non_null(it[0].after);
+  assert_string_equal(it[0].after, "seance/s127");
 }
 
 static void test_pull_parse_rejects(void **state)
 {
-  char *accounts[20];
+  struct md_pull_item it[16];
   unsigned long seq;
   char scope;
-  char cmd[] = "MD", tgt[] = "?";
-
   (void)state;
 
-  /* scope "X" */
-  {
-    char seqs[] = "7", scope_s[] = "X", names[] = "acct1";
-    char *parv[5] = { cmd, tgt, seqs, scope_s, names };
-    assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, accounts, 16));
-  }
-
-  /* seq "7x" */
-  {
-    char seqs[] = "7x", scope_s[] = "A", names[] = "acct1";
-    char *parv[5] = { cmd, tgt, seqs, scope_s, names };
-    assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, accounts, 16));
-  }
-
-  /* 17 names */
-  {
-    char seqs[] = "7", scope_s[] = "A";
-    char names[] = "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q";
-    char *parv[5] = { cmd, tgt, seqs, scope_s, names };
-    assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, accounts, 20));
-  }
-
-  /* a 16-char name */
-  {
-    char seqs[] = "7", scope_s[] = "A";
-    char names[] = "aaaaaaaaaaaaaaaa,b";
-    char *parv[5] = { cmd, tgt, seqs, scope_s, names };
-    assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, accounts, 20));
-  }
-
-  /* empty list */
-  {
-    char seqs[] = "7", scope_s[] = "A", names[] = "";
-    char *parv[5] = { cmd, tgt, seqs, scope_s, names };
-    assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, accounts, 16));
-  }
+  /* bare account, no '=' */
+  assert_int_equal(-1, pp("7", "A", "a1", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "A", "a1=0.0000000000000000,a2", it, 8, &seq, &scope));
+  /* empty value, empty continuation key */
+  assert_int_equal(-1, pp("7", "A", "a1=", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "R", "a1=+", it, 8, &seq, &scope));
+  /* empty account, empty item, empty list */
+  assert_int_equal(-1, pp("7", "A", "=0.0000000000000000", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "A", "a1=0.0000000000000000,", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "A", "", it, 8, &seq, &scope));
+  /* a bad fingerprint */
+  assert_int_equal(-1, pp("7", "A", "a1=2.bcff", it, 8, &seq, &scope));
+  /* a continuation beside another item, either order */
+  assert_int_equal(-1, pp("7", "R", "a1=+k,a2=0.0000000000000000", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "R", "a2=0.0000000000000000,a1=+k", it, 8, &seq, &scope));
+  /* a continuation with scope A */
+  assert_int_equal(-1, pp("7", "A", "a1=+k", it, 8, &seq, &scope));
+  /* nine items */
+  assert_int_equal(-1, pp("7", "A",
+         "a=0.0000000000000000,b=0.0000000000000000,c=0.0000000000000000,"
+         "d=0.0000000000000000,e=0.0000000000000000,f=0.0000000000000000,"
+         "g=0.0000000000000000,h=0.0000000000000000,i=0.0000000000000000",
+         it, 16, &seq, &scope));
+  /* a caller capacity smaller than the count */
+  assert_int_equal(-1, pp("7", "A",
+         "a=0.0000000000000000,b=0.0000000000000000", it, 1, &seq, &scope));
+  /* a 16-byte account */
+  assert_int_equal(-1, pp("7", "A", "aaaaaaaaaaaaaaaa=0.0000000000000000",
+                          it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "R", "aaaaaaaaaaaaaaaa=+k", it, 8, &seq, &scope));
+  /* keys md_wire_key_valid refuses: leading digit, a space, a comma in an
+   * ordinary key, a ':' start */
+  assert_int_equal(-1, pp("7", "R", "a1=+1key", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "R", "a1=+ke y", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "R", "a1=+k,j", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "R", "a1=+:k", it, 8, &seq, &scope));
+  /* scope and seq */
+  assert_int_equal(-1, pp("7", "X", "a1=0.0000000000000000", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "", "a1=0.0000000000000000", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7", "AR", "a1=0.0000000000000000", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("7x", "A", "a1=0.0000000000000000", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("", "A", "a1=0.0000000000000000", it, 8, &seq, &scope));
+  assert_int_equal(-1, pp("99999999999999999999", "A", "a1=0.0000000000000000",
+                          it, 8, &seq, &scope));
 }
 
-/* Review fix round 1, Critical #1: an empty scope token used to be read
- * at parv[3][1] before confirming parv[3][0] wasn't already the
- * terminating NUL -- a one-byte out-of-bounds read on exactly this
- * input (reproduced with ASan against the pre-fix code). scope_s is
- * sized to exactly one byte (just the NUL), matching the ASan repro,
- * so any OOB read here is as directly exercised as a stack-allocated
- * C string can make it. */
-static void test_pull_parse_empty_scope_no_oob(void **state)
+static void test_pull_parse_short_parc(void **state)
 {
-  char *accounts[16];
+  struct md_pull_item it[8];
   unsigned long seq;
   char scope;
-  char cmd[] = "MD", tgt[] = "?", seqs[] = "7", scope_s[] = "", names[] = "acct1";
-  char *parv[5] = { cmd, tgt, seqs, scope_s, names };
-
+  char cmd[] = "MD", tgt[] = "?", s[] = "7", sc[] = "A";
+  char *parv[5] = { cmd, tgt, s, sc, NULL };
   (void)state;
 
-  assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, accounts, 16));
+  assert_int_equal(-1, md_pull_parse(4, parv, &seq, &scope, it, 8));
+  assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, it, 8));
 }
 
-/* Review fix round 1, Important #3: parv[2]'s sequence number was
- * parsed by a second, unguarded hand-rolled loop (not
- * md_parse_uint_field), so a 20-digit seq silently wrapped instead of
- * being rejected. */
-static void test_pull_parse_seq_overflow_rejected(void **state)
+static void test_pull_parse_persistence_key(void **state)
 {
-  char *accounts[16];
+  struct md_pull_item it[8];
   unsigned long seq;
   char scope;
-  char cmd[] = "MD", tgt[] = "?";
-  char seqs[] = "99999999999999999999", scope_s[] = "A", names[] = "acct1";
-  char *parv[5] = { cmd, tgt, seqs, scope_s, names };
-
   (void)state;
 
-  assert_int_equal(-1, md_pull_parse(5, parv, &seq, &scope, accounts, 16));
+  /* a draft/persistence/ key may hold ',': the key runs to the end */
+  assert_int_equal(1, pp("3", "R", "a1=+draft/persistence/x,y", it, 8,
+                         &seq, &scope));
+  assert_string_equal(it[0].after, "draft/persistence/x,y");
+}
+
+static void test_pull_more_parse_ok(void **state)
+{
+  char cmd[] = "MD", tgt[] = "+", s[] = "7", acct[] = "a1",
+       key[] = "seance/s127";
+  char *parv[5] = { cmd, tgt, s, acct, key };
+  unsigned long seq = 0;
+  const char *a = NULL, *k = NULL;
+  (void)state;
+
+  assert_int_equal(0, md_pull_more_parse(5, parv, &seq, &a, &k));
+  assert_true(seq == 7);
+  assert_string_equal(a, "a1");
+  assert_string_equal(k, "seance/s127");
+}
+
+static void test_pull_more_parse_rejects(void **state)
+{
+  char cmd[] = "MD", tgt[] = "+", s[] = "7", s2[] = "7x", acct[] = "a1",
+       big[] = "aaaaaaaaaaaaaaaa", key[] = "seance/s127", badkey[] = "1k",
+       empty[] = "";
+  char *ok[5] = { cmd, tgt, s, acct, key };
+  char *badseq[5] = { cmd, tgt, s2, acct, key };
+  char *bigacct[5] = { cmd, tgt, s, big, key };
+  char *noacct[5] = { cmd, tgt, s, empty, key };
+  char *bad[5] = { cmd, tgt, s, acct, badkey };
+  char *nokey[5] = { cmd, tgt, s, acct, NULL };
+  unsigned long seq;
+  const char *a, *k;
+  (void)state;
+
+  assert_int_equal(-1, md_pull_more_parse(4, ok, &seq, &a, &k));
+  assert_int_equal(-1, md_pull_more_parse(5, nokey, &seq, &a, &k));
+  assert_int_equal(-1, md_pull_more_parse(5, badseq, &seq, &a, &k));
+  assert_int_equal(-1, md_pull_more_parse(5, bigacct, &seq, &a, &k));
+  assert_int_equal(-1, md_pull_more_parse(5, noacct, &seq, &a, &k));
+  assert_int_equal(-1, md_pull_more_parse(5, bad, &seq, &a, &k));
+}
+
+static void test_classify_pull_more(void **state)
+{
+  (void)state;
+  assert_int_equal(MD_T_PULL_MORE, md_target_classify("+"));
+  assert_int_equal(MD_T_INVALID, md_target_classify("+x"));
+}
+
+static void test_eob_table_size(void **state)
+{
+  (void)state;
+  assert_true(md_eob_table_size(0) == 64);
+  assert_true(md_eob_table_size(32) == 64);
+  assert_true(md_eob_table_size(33) == 128);
+  assert_true(md_eob_table_size(5000) == 16384);
+  assert_true(md_eob_table_size(0xffffffffu) == 0x80000000u);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1414,6 +1502,8 @@ static void test_fp_parse_roundtrip(void **state)
   assert_int_equal(out.rows, 3);
   assert_int_equal(md_fp_parse("0.0000000000000000", &out), 0);
   assert_int_equal(out.rows, 0);
+  assert_int_equal(md_fp_parse("4294967295.0000000000000000", &out), 0);
+  assert_true(out.rows == 4294967295u);
 }
 
 static void test_fp_parse_rejects(void **state)
@@ -1422,6 +1512,7 @@ static void test_fp_parse_rejects(void **state)
     "", "1", "1.", "1.xyz", "1.0123", "-1.0000000000000000",
     "1.00000000000000000", "1.000000000000000G", ".0000000000000000",
     "1.0000000000000000x", "1.ABCDEF0123456789", "99999999999.0000000000000000",
+    "4294967296.0000000000000000",
     NULL
   };
   struct md_fp out;
@@ -1472,10 +1563,15 @@ int main(void)
     cmocka_unit_test(test_chunk_abandon_final_piece_no_poison),
     cmocka_unit_test(test_chunk_rejects_oversize_identity),
     cmocka_unit_test(test_stamp_parse_rejects_over_bufsize),
-    cmocka_unit_test(test_pull_parse_ok),
+    cmocka_unit_test(test_pull_parse_fp_items),
+    cmocka_unit_test(test_pull_parse_continue),
     cmocka_unit_test(test_pull_parse_rejects),
-    cmocka_unit_test(test_pull_parse_empty_scope_no_oob),
-    cmocka_unit_test(test_pull_parse_seq_overflow_rejected),
+    cmocka_unit_test(test_pull_parse_short_parc),
+    cmocka_unit_test(test_pull_parse_persistence_key),
+    cmocka_unit_test(test_pull_more_parse_ok),
+    cmocka_unit_test(test_pull_more_parse_rejects),
+    cmocka_unit_test(test_classify_pull_more),
+    cmocka_unit_test(test_eob_table_size),
     cmocka_unit_test(test_topn_fewer_than_cap),
     cmocka_unit_test(test_topn_exactly_cap),
     cmocka_unit_test(test_topn_more_than_cap_newest_last),

@@ -7,11 +7,11 @@
  * any later version.
  *
  * See include/metadata_lww.h.  Keep this file free of ircd headers: it
- * is compiled standalone for the cmocka suite.  No allocation; no
- * <stdio.h>/<stdlib.h> -- every integer is parsed and formatted by hand
- * so the only headers pulled in are <string.h> (for the handful of
- * byte-level helpers below) plus the <stdint.h>/<stddef.h> the header
- * already brings in.
+ * is compiled standalone for the cmocka suite.  No allocation.  The
+ * wire integers are parsed and formatted by hand; <stdio.h> is here
+ * only for snprintf (md_fp_format, md_stamp_format).  The other headers
+ * are <string.h> (the byte-level helpers below) plus the
+ * <stdint.h>/<stddef.h> the header already brings in.
  */
 #include "metadata_lww.h"
 
@@ -448,6 +448,8 @@ enum md_target_kind md_target_classify(const char *parv1)
     return len == 1 ? MD_T_PULL : MD_T_INVALID;
   if (parv1[0] == '.')
     return len == 1 ? MD_T_PULL_END : MD_T_INVALID;
+  if (parv1[0] == '+')
+    return len == 1 ? MD_T_PULL_MORE : MD_T_INVALID;
 
   return MD_T_NICK;
 }
@@ -667,69 +669,137 @@ void md_chunk_abandon(struct md_chunk *c, const char *account,
 /* PULL parameter parsing                                              */
 /* ------------------------------------------------------------------ */
 
-int md_pull_parse(int parc, char *parv[], unsigned long *seq, char *scope,
-                   char *accounts[], int max)
+static int md_pull_seq(char *parv[], unsigned long *seq)
 {
-  const char *seqtext;
-  size_t seqlen;
   uint64_t useq;
+
+  if (!parv[2] ||
+      0 != md_parse_uint_field(parv[2], strlen(parv[2]), (uint64_t)~(uint64_t)0,
+                               &useq))
+    return -1;
+  *seq = (unsigned long)useq;
+  return 0;
+}
+
+int md_pull_parse(int parc, char *parv[], unsigned long *seq, char *scope,
+                  struct md_pull_item items[], int max)
+{
+  unsigned long useq;
   char *p, *start;
   int count = 0;
+  int cont = 0;
 
-  if (!parv || parc < 5 || !seq || !scope || !accounts)
+  if (!parv || parc < 5 || !seq || !scope || !items)
+    return -1;
+  if (max > MD_PULL_MAX_ACCOUNTS)
+    max = MD_PULL_MAX_ACCOUNTS;
+
+  if (md_pull_seq(parv, &useq) != 0)
     return -1;
 
-  /* parv[2]: decimal sequence number, the whole field. Reuses the same
-   * overflow-guarded field parser the stamp fields use, rather than a
-   * second hand-rolled (and unguarded) accumulation loop. */
-  seqtext = parv[2];
-  if (!seqtext)
-    return -1;
-  seqlen = strlen(seqtext);
-  if (0 != md_parse_uint_field(seqtext, seqlen, (uint64_t)~(uint64_t)0,
-                                &useq))
-    return -1;
-
-  /* parv[3]: scope, exactly "A" or "R". Check for an empty token
-   * (parv[3][0] == '\0') BEFORE ever indexing [1] -- a 1-byte buffer
-   * holding just the NUL is a realistic malformed/partial PULL
-   * request, and indexing [1] first (as the old form of this check
-   * did, via short-circuit ordering that read [1] before confirming
-   * [0] wasn't already the terminator) is a one-byte out-of-bounds
-   * read on exactly that input. */
+  /* Check [0] before ever indexing [1]: an empty scope token is a
+   * 1-byte buffer. */
   if (!parv[3] || parv[3][0] == '\0')
     return -1;
   if ((parv[3][0] != 'A' && parv[3][0] != 'R') || parv[3][1] != '\0')
     return -1;
 
-  /* parv[4]: 1-16 non-empty names of <= 15 bytes, comma-separated,
-   * split in place. */
-  if (!parv[4])
+  if (!parv[4] || parv[4][0] == '\0')
     return -1;
 
   start = parv[4];
-  for (p = start;; p++) {
-    if (*p == ',' || *p == '\0') {
-      size_t namelen = (size_t)(p - start);
-      int end = (*p == '\0');
+  for (;;) {
+    char *eq = NULL;
+    struct md_pull_item *it;
 
-      if (namelen == 0 || namelen > 15)
+    for (p = start; *p && *p != ','; p++) {
+      if (*p == '=') {
+        eq = p;
+        break;
+      }
+    }
+    /* No '=' in the item: malformed (also an empty item). */
+    if (!eq || eq == start || (size_t)(eq - start) > 15)
+      return -1;
+    if (count >= max)
+      return -1;
+    it = &items[count];
+    it->account = start;
+    it->after = NULL;
+    md_fp_init(&it->fp);
+
+    if (eq[1] == '+') {
+      /* A continuation: the key is the rest of the field. */
+      if (parv[3][0] == 'A' || eq[2] == '\0' ||
+          !md_wire_key_valid(eq + 2))
         return -1;
-      if (count >= 16 || count >= max)
-        return -1;
+      cont = 1;
+      it->after = eq + 2;
+      count++;
+      *eq = '\0';
+      break;
+    }
+
+    /* A fingerprint runs to the next ',' or the end. */
+    for (p = eq + 1; *p && *p != ','; p++)
+      ;
+    {
+      char save = *p;
 
       *p = '\0';
-      accounts[count++] = start;
-
-      if (end)
-        break;
-      start = p + 1;
+      if (md_fp_parse(eq + 1, &it->fp) != 0) {
+        *p = save;
+        return -1;
+      }
+      *p = save;
     }
+    *eq = '\0';
+    count++;
+    if (*p == '\0')
+      break;
+    *p = '\0';
+    start = p + 1;
   }
 
-  *seq = (unsigned long)useq;
+  if (cont && count != 1)
+    return -1;
+
+  *seq = useq;
   *scope = parv[3][0];
   return count;
+}
+
+int md_pull_more_parse(int parc, char *parv[], unsigned long *seq,
+                       const char **account, const char **key)
+{
+  unsigned long useq;
+  size_t alen;
+
+  if (!parv || parc < 5 || !seq || !account || !key)
+    return -1;
+  if (md_pull_seq(parv, &useq) != 0)
+    return -1;
+  if (!parv[3] || !parv[4])
+    return -1;
+  alen = strlen(parv[3]);
+  if (alen == 0 || alen > 15)
+    return -1;
+  if (!md_wire_key_valid(parv[4]))
+    return -1;
+  *seq = useq;
+  *account = parv[3];
+  *key = parv[4];
+  return 0;
+}
+
+unsigned int md_eob_table_size(unsigned int accounts)
+{
+  unsigned int size = 64;
+
+  /* 2 * accounts without overflow: past 2^30 accounts, cap at 2^31. */
+  while (size < 0x80000000u && (size / 2) < accounts)
+    size <<= 1;
+  return size;
 }
 
 /* ------------------------------------------------------------------ */

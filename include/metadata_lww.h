@@ -234,6 +234,7 @@ enum md_target_kind {
   MD_T_SESSION,          /**< "!<session-id>" -- a bouncer session. */
   MD_T_PULL,             /**< Exactly "?" -- a pull request. */
   MD_T_PULL_END,         /**< Exactly "." -- a pull end marker. */
+  MD_T_PULL_MORE,        /**< Exactly "+" -- more rows remain (MD + seq acct key). */
   MD_T_INVALID           /**< Empty, or a bare sigil with nothing after
                            *   it, or "?"/"." with trailing bytes. */
 };
@@ -357,24 +358,6 @@ extern int md_chunk_feed(struct md_chunk *c, const char *account,
 extern void md_chunk_abandon(struct md_chunk *c, const char *account,
                               const char *stamp, const char *key, int more);
 
-/** Parse an MD PULL request's trailing parameters: parv[2] a decimal
- * sequence number, parv[3] exactly "A" or "R" (the pull scope), and
- * parv[4] a comma-separated list of 1-16 non-empty account names, each
- * at most 15 bytes. @a parv[4] is split in place (commas overwritten
- * with NUL bytes) and @a accounts is filled with pointers into it, up
- * to @a max entries.
- *
- * @param[in]  parc     Must be at least 5 (parv[0..4] all present).
- * @param[out] seq      The parsed sequence number.
- * @param[out] scope    'A' or 'R'.
- * @param[out] accounts Filled with up to @a max pointers into parv[4].
- * @param[in]  max      Capacity of @a accounts.
- * @return the number of names (1-16) on success, or -1 if any field is
- * malformed.
- */
-extern int md_pull_parse(int parc, char *parv[], unsigned long *seq,
-                          char *scope, char *accounts[], int max);
-
 /** Bounded top-N-by-stamp selection (fix round 1, 2026-11-02): where a
  * new row's stamp belongs among the up to @a cap rows a caller is
  * keeping, newest first out of however many a full account walk visits
@@ -496,5 +479,49 @@ extern int md_fp_format(char *buf, size_t len, const struct md_fp *fp);
  * uint32_t), '.', exactly 16 lowercase hex digits, nothing after.
  * @return 0 on success, -1 if malformed. */
 extern int md_fp_parse(const char *text, struct md_fp *out);
+
+/** At most this many accounts in one pull request. */
+#define MD_PULL_MAX_ACCOUNTS 8
+
+/** One account asked for in an "MD ?" request. */
+struct md_pull_item {
+  const char *account;   /**< Into parv[4]. */
+  struct md_fp fp;       /**< What the asker holds; meaningful when @a after is NULL. */
+  const char *after;     /**< NULL, or the key to continue after (into parv[4]). */
+};
+
+/** Parse an MD PULL request's trailing parameters: parv[2] a decimal
+ * sequence number, parv[3] exactly "A" or "R" (the pull scope), and
+ * parv[4] a comma-separated list of 1..@a max (at most
+ * MD_PULL_MAX_ACCOUNTS) items, each "<account>=<fp>" (an md_fp_parse text)
+ * or "<account>=+<key>" (a continuation: rows after <key>).  An account is
+ * 1-15 bytes; an item without '=' is malformed.  A continuation must be
+ * the only item and needs scope "R"; its key runs to the end of parv[4]
+ * (commas included) and must pass md_wire_key_valid.
+ *
+ * @a parv[4] is cut in place: the commas and the '=' of each item are
+ * overwritten with NUL, and the items point into it.  Nothing is written
+ * to the outputs unless the whole request parses.
+ *
+ * @param[in]  parc   Must be at least 5.
+ * @param[out] seq    The parsed sequence number.
+ * @param[out] scope  'A' or 'R'.
+ * @param[out] items  Filled with the parsed items.
+ * @param[in]  max    Capacity of @a items.
+ * @return the number of items on success, or -1 if anything is malformed.
+ */
+extern int md_pull_parse(int parc, char *parv[], unsigned long *seq,
+                         char *scope, struct md_pull_item items[], int max);
+
+/** Parse "MD + <seq> <acct> <key>" (parv[2] seq, parv[3] a 1-15 byte
+ * account, parv[4] a key md_wire_key_valid accepts).  The outputs point
+ * into @a parv and are written only on success.
+ * @return 0 on success, -1 if malformed. */
+extern int md_pull_more_parse(int parc, char *parv[], unsigned long *seq,
+                              const char **account, const char **key);
+
+/** Table size for @a accounts attached accounts: the next power of two at
+ * or above twice the count, at least 64. */
+extern unsigned int md_eob_table_size(unsigned int accounts);
 
 #endif /* INCLUDED_metadata_lww_h */
