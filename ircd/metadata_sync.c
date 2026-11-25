@@ -513,166 +513,9 @@ void mdsync_limit_notice(struct Client *link, const char *target,
                        link, why);
 }
 
-/** Largest number of rows (live + tombstone) a pull reply sends for one
- * account (W4 plan bound: "MDSYNC_MAX_ROWS"). */
-#define MDSYNC_MAX_ROWS 128
-
-/** Largest number of rows (live + tombstone) a pull reply's row walk
- * VISITS for one account, before stopping outright (fix round 1
- * follow-up, security review 2026-11-02): row_select_cb's own "never
- * stop early" rule (needed to find the true newest MDSYNC_MAX_ROWS
- * regardless of raw key order) made the walk unbounded -- an account
- * can carry an unlimited number of tombstones (SET then DELETE many
- * distinct key names within METADATA_TOMBSTONE_TTL, no per-account
- * tombstone cap exists), each one a full O(rows) scan step on the main
- * loop, so a user could stall a pull of their own account arbitrarily.
- * 32x MDSYNC_MAX_ROWS: generous enough that a reply is essentially
- * never actually visit-capped in practice (an account would need to
- * carry 32x its own row-reply budget in distinct historical keys/
- * tombstones), while still bounding the walk to a fixed, small multiple
- * of the existing reply-size bound rather than the account's unbounded
- * tombstone count. */
-#define MDSYNC_MAX_VISIT (32 * MDSYNC_MAX_ROWS)
-
 /** Largest number of read markers a pull reply sends for one account --
  * the newest by timestamp (W4 plan bound: "MDSYNC_MAX_MARKERS"). */
 #define MDSYNC_MAX_MARKERS 256
-
-/** One candidate row held during a pull reply's bounded top-N-by-stamp
- * selection (fix round 1, 2026-11-02): metadata_account_foreach_version's
- * own key/value buffers are reused by the very next row before this
- * row's callback returns, so a row kept as a candidate must own a COPY
- * of its key and value, not a pointer into those buffers. Sized from
- * metadata.c's own per-row key buffer (160 bytes -- "draft/persistence/..."
- * keys run up to 127) and METADATA_VALUE_LEN for the value. */
-struct mdsync_row_candidate {
-  char key[160];
-  struct md_stamp st;
-  int tombstone;
-  int vis;
-  size_t vlen;
-  char value[METADATA_VALUE_LEN];
-};
-
-/** metadata_account_foreach_version callback: keep the MDSYNC_MAX_ROWS
- * newest-by-stamp rows seen so far (live or tombstone), via
- * md_topn_insert -- md_topn_place's pure insertion-position decision
- * plus the shift, done on the stamps and a small index array only.
- * Mirrors mdsync_marker_cb's "ascending kept array, evict the oldest"
- * shape, generalized from a timestamp string to a struct md_stamp.
- * Unlike the old row_cb, this does not stop at MDSYNC_MAX_ROWS:
- * metadata.c's own walk is raw LMDB key order, not stamp order, so the
- * single newest row can arrive anywhere, including dead last (the
- * row-cap bug this replaces: a key that sorted after the 128th by raw
- * key order was never sent by any pull, ever, ranking-review 2026-11-02)
- * -- it DOES still stop, at the separate, much larger MDSYNC_MAX_VISIT
- * (security review 2026-11-02, same day): an account's tombstone count
- * has no cap of its own, so visiting every row unconditionally would
- * make the walk an unbounded, user-triggerable main-loop scan.
- *
- * Memory: bounded at exactly MDSYNC_MAX_ROWS candidates
- * (~1192 bytes each -- 160 + stamp + 2 ints + size_t + 1024 -- about
- * 153KB total for the full cap), never grown past that regardless of
- * how many rows the account actually has; heap-allocated by the caller
- * (mdsync_answer_pull), same reasoning as the pre-existing marker
- * struct's own heap allocation just below.  The candidates sit in a
- * pool and never move once written (push-2 final fix wave, M-4): an
- * insert shifts the 16-byte stamps and the int slot[] index, not the
- * ~1.2KB rows -- an account whose stamps ascend in key order used to
- * cost ~127 whole-row shifts per visited row, ~600MB of memmove per
- * pull at the visit cap. The walk itself is bounded separately, at
- * MDSYNC_MAX_VISIT rows visited (see mdsync_row_select_cb). */
-struct mdsync_row_select {
-  struct Client *link;
-  const char *account;
-  int count;             /**< number of candidates held, 0..MDSYNC_MAX_ROWS */
-  int visited;           /**< rows visited so far this walk, 0..MDSYNC_MAX_VISIT */
-  int capped;            /**< 1 once the row-cap L_WARNING has been logged
-                           *   for this account's walk -- logged once. */
-  int visit_capped;      /**< 1 once the visit-cap L_WARNING has been
-                           *   logged -- logged once, distinct from capped. */
-  struct md_stamp stamps[MDSYNC_MAX_ROWS];  /**< ascending by stamp:
-                           *   the held rows' stamps, by ordered position */
-  int slot[MDSYNC_MAX_ROWS];  /**< the pool slot (rows[]) of the row at
-                           *   each ordered position */
-  struct mdsync_row_candidate rows[MDSYNC_MAX_ROWS];  /**< the pool: a
-                           *   row is written once, into the slot
-                           *   md_topn_insert hands out, and never moved */
-};
-
-static int mdsync_row_select_cb(const char *key, const struct md_version *v, void *arg)
-{
-  struct mdsync_row_select *a = (struct mdsync_row_select *)arg;
-  int ps;
-  size_t vlen;
-
-  /* Hard visit cap (fix round 1 follow-up, security review
-   * 2026-11-02): checked and counted BEFORE anything else, so it
-   * bounds the walk regardless of how many of the visited rows are
-   * actually kept -- an unbounded number of tombstones (no per-account
-   * cap exists) would otherwise make this a user-triggerable
-   * unbounded main-loop scan via "never stop early" below. Stopping
-   * the walk here still keeps whatever MDSYNC_MAX_ROWS newest rows
-   * were found among the MDSYNC_MAX_VISIT visited -- a smaller,
-   * bounded reply, not a correctness regression on top of the
-   * (already bounded-reply) row cap. */
-  a->visited++;
-  if (a->visited > MDSYNC_MAX_VISIT) {
-    if (!a->visit_capped) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "mdsync_answer_pull: visit cap (%d) reached for account %s "
-                "pulled by %C - row walk stopped early",
-                MDSYNC_MAX_VISIT, a->account, a->link);
-      a->visit_capped = 1;
-    }
-    return 1;   /* stop the walk outright */
-  }
-
-  /* An internal key (last_present: this server's own observation, a TTL
-   * row; a key the wire validator refuses) stays here: never sent, and
-   * it takes no place among the newest MDSYNC_MAX_ROWS (push-2 final
-   * fix wave, M-2). */
-  if (!md_key_replicable(key))
-    return 0;
-
-  if (a->count >= MDSYNC_MAX_ROWS && !a->capped) {
-    /* Reached the first time a row arrives once the cap is already
-     * full, whether or not THIS particular row ends up kept -- from
-     * here on the account has more rows than MDSYNC_MAX_ROWS and the
-     * reply is truncated to the newest, logged once per account per
-     * pull, not once per such row. */
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "mdsync_answer_pull: row cap (%d) reached for account %s "
-              "pulled by %C - reply truncated to the newest",
-              MDSYNC_MAX_ROWS, a->account, a->link);
-    a->capped = 1;
-  }
-
-  if (strlen(key) >= sizeof(a->rows[0].key))
-    return 0;   /* defensive only: metadata.c's own keybuf is smaller */
-
-  ps = md_topn_insert(a->stamps, a->slot, &a->count, MDSYNC_MAX_ROWS, &v->st);
-  if (ps < 0)
-    return 0;   /* not newer than anything kept -- discard */
-
-  vlen = v->vlen;
-  if (vlen >= sizeof(a->rows[ps].value))
-    vlen = sizeof(a->rows[ps].value) - 1;   /* defensive; v->vlen is
-                                              * already <= METADATA_VALUE_LEN */
-
-  ircd_strncpy(a->rows[ps].key, key, sizeof(a->rows[ps].key));
-  a->rows[ps].st = v->st;
-  a->rows[ps].tombstone = v->tombstone;
-  a->rows[ps].vis = v->vis;
-  a->rows[ps].vlen = vlen;
-  if (vlen)
-    memcpy(a->rows[ps].value, v->value, vlen);
-  a->rows[ps].value[vlen] = '\0';
-
-  return 0;   /* keep walking (bounded by MDSYNC_MAX_VISIT above) --
-               * every visited row must be considered to find the true
-               * newest MDSYNC_MAX_ROWS among them */
-}
 
 /** One kept read-marker candidate.  mdsync_marker_arg::markers is kept in
  * ascending timestamp order (index 0 is the OLDEST of the kept set), so
@@ -772,87 +615,154 @@ static int mdsync_pullback_due(struct Client *link, const char *account)
   return 1;
 }
 
+/** Send @a account's newest MDSYNC_MAX_MARKERS read markers to @a link as
+ * "MR account target ts" (the channel's canonical spelling when the target
+ * names a live channel). */
+static void mdsync_send_markers(struct Client *link, const char *account)
+{
+  /* Heap-allocated: ~59KB (MDSYNC_MAX_MARKERS * sizeof(struct
+   * mdsync_marker)) is too much to put on the stack. */
+  struct mdsync_marker_arg *ma =
+    (struct mdsync_marker_arg *)MyMalloc(sizeof(struct mdsync_marker_arg));
+  int j;
+
+  if (!ma)
+    return;
+  ma->link = link;
+  ma->account = account;
+  ma->count = 0;
+  ma->capped = 0;
+
+  metadata_readmarker_foreach(account, mdsync_marker_cb, ma);
+
+  for (j = 0; j < ma->count; j++) {
+    struct Channel *chptr = FindChannel(ma->markers[j].target);
+    const char *display = chptr ? chptr->chname : ma->markers[j].target;
+
+    sendcmdto_one(&me, CMD_MARKREAD, link, "%s %s %s",
+                 account, display, ma->markers[j].ts);
+  }
+  MyFree(ma);
+}
+
+/** One page of a pull answer for one account, as its walk fills it. */
+struct mdsync_page {
+  struct Client *link;
+  const char *account;   /**< as the asker named it; the row lines carry it */
+  int sent;              /**< replicable rows sent, 0..MDSYNC_PAGE_ROWS */
+  int more;              /**< a replicable row follows the last one sent */
+  char last[160];        /**< key of the last row sent (the walk's own key
+                          *   buffer is 160 bytes, so a key always fits) */
+};
+
+/** metadata_account_foreach_version_from callback: send each replicable row
+ * (live or deletion marker) until the page is full, then stop on the next
+ * replicable row without sending it -- that look-ahead row is how the page
+ * knows more remain without a 129th row on the wire. */
+static int mdsync_page_cb(const char *key, const struct md_version *v,
+                          void *arg)
+{
+  struct mdsync_page *pg = (struct mdsync_page *)arg;
+
+  /* An internal key (last_present: this server's own observation, a TTL
+   * row; a key the wire validator refuses, such as the CLEAR floor) stays
+   * here: never sent, and it takes no place on the page. */
+  if (!md_key_replicable(key))
+    return 0;
+  if (pg->sent >= MDSYNC_PAGE_ROWS) {
+    pg->more = 1;
+    return 1;
+  }
+  metadata_emit_versioned(&me, pg->link, NULL, pg->account, key, v);
+  ircd_strncpy(pg->last, key, sizeof(pg->last));
+  pg->sent++;
+  return 0;
+}
+
+/** Answer one item of a pull request: a fingerprint item gets nothing when
+ * this server's fingerprint of the account equals the asker's, else the
+ * account's first page; a continuation item gets the page after its key.
+ * A page that did not reach the end is followed by "MD + seq acct key".
+ * Scope 'A' adds the read markers after a fingerprint item's rows (in step
+ * or not), never after a continuation. */
+static void mdsync_answer_item(struct Client *link, unsigned long seq,
+                               char scope, const struct md_pull_item *it)
+{
+  struct mdsync_page pg;
+  int in_step = 0;
+
+  /* Without a store this server holds no rows: markers only, as before. */
+  if (!metadata_lmdb_is_available())
+    goto markers;
+
+  if (!it->after) {
+    struct md_fp ours;
+
+    /* A capped walk leaves ours unknown, which equals nothing: pages.  A
+     * store error is answered the same way (logged): sending the first
+     * page costs rows, while calling the account in step on a fingerprint
+     * we could not compute would leave the asker missing whatever it
+     * lacks until the account's next pull. */
+    if (metadata_account_fingerprint(it->account, &ours) < 0)
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "mdsync_answer_pull: store error fingerprinting account %s "
+                "pulled by %C - answering with its first page",
+                it->account, link);
+    else
+      in_step = md_fp_equal(&ours, &it->fp);
+  }
+  if (in_step)
+    goto markers;
+
+  memset(&pg, 0, sizeof(pg));
+  pg.link = link;
+  pg.account = it->account;
+
+  /* Pages are cut by key, so a key holding both a live row and a deletion
+   * marker (an anomaly; visited live half first) loses its marker half
+   * when a page ends on its live half. */
+  if (metadata_account_foreach_version_from(it->account, it->after,
+                                            mdsync_page_cb, &pg) < 0) {
+    /* A store error is not the end of the rows.  With rows sent, "MD +"
+     * names the last one, so the asker asks on from there (each such page
+     * moves past at least one row: no loop).  With none sent there is no
+     * key to name; the asker learns nothing new and asks again on the
+     * account's next pull. */
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "mdsync_answer_pull: store error walking account %s after %s "
+              "for %C, %d row(s) sent%s",
+              it->account, it->after ? it->after : "(start)", link,
+              pg.sent, pg.sent ? " - asking it to continue" : "");
+    if (pg.sent)
+      pg.more = 1;
+  }
+  if (pg.more)
+    sendcmdto_one(&me, CMD_METADATA, link, "+ %lu %s %s",
+                  seq, it->account, pg.last);
+
+markers:
+  if (scope == 'A' && !it->after)
+    mdsync_send_markers(link, it->account);
+}
+
 void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
-                        char *accounts[], int n)
+                        const struct md_pull_item items[], int n)
 {
   int i;
 
-  if (!link || !accounts || n <= 0)
+  if (!link || !items || n <= 0)
     return;
 
   /* metadata_emit_versioned's single-target path already screens for
-   * IsIRCv3Aware (see mdsync_send_line), but the MR lines and the
+   * IsIRCv3Aware (see mdsync_send_line), but the MR lines, "MD +" and the
    * closing "MD . seq" below go straight through sendcmdto_one and
    * never pass through it -- this blanket guard is what keeps every
    * form in this reply off a link that cannot parse any of it. */
   if (!IsIRCv3Aware(link))
     return;
 
-  for (i = 0; i < n; i++) {
-    /* Heap-allocated: ~153KB (MDSYNC_MAX_ROWS * sizeof(struct
-     * mdsync_row_candidate), plus the parallel stamps[] array) is
-     * well past what belongs on the stack once per account in this
-     * loop -- same reasoning as the marker struct just below, bigger
-     * only because a row's value (up to METADATA_VALUE_LEN) dwarfs a
-     * marker's fixed-width timestamp. */
-    struct mdsync_row_select *rows =
-      (struct mdsync_row_select *)MyMalloc(sizeof(struct mdsync_row_select));
-    int j;
-
-    if (rows) {
-      rows->link = link;
-      rows->account = accounts[i];
-      rows->count = 0;
-      rows->visited = 0;
-      rows->capped = 0;
-      rows->visit_capped = 0;
-      metadata_account_foreach_version(accounts[i], mdsync_row_select_cb, rows);
-
-      /* Emission order is free (each row merges independently on the
-       * receiver, metadata_lww.c's md_lww_take) -- ascending by stamp
-       * (oldest-of-the-selected-set first), the slot[] index's own
-       * order, needs no extra sort pass. */
-      for (j = 0; j < rows->count; j++) {
-        const struct mdsync_row_candidate *rc = &rows->rows[rows->slot[j]];
-        struct md_version ev;
-
-        ev.st = rc->st;
-        ev.tombstone = rc->tombstone;
-        ev.vis = rc->vis;
-        ev.value = rc->tombstone ? NULL : rc->value;
-        ev.vlen = rc->vlen;
-        metadata_emit_versioned(&me, link, NULL, accounts[i], rc->key, &ev);
-      }
-      MyFree(rows);
-    }
-
-    if (scope == 'A') {
-      /* Heap-allocated: ~59KB (MDSYNC_MAX_MARKERS * sizeof(struct
-       * mdsync_marker)) is too much to put on the stack once per
-       * account in this loop. */
-      struct mdsync_marker_arg *ma =
-        (struct mdsync_marker_arg *)MyMalloc(sizeof(struct mdsync_marker_arg));
-      int j;
-
-      if (!ma)
-        continue;
-      ma->link = link;
-      ma->account = accounts[i];
-      ma->count = 0;
-      ma->capped = 0;
-
-      metadata_readmarker_foreach(accounts[i], mdsync_marker_cb, ma);
-
-      for (j = 0; j < ma->count; j++) {
-        struct Channel *chptr = FindChannel(ma->markers[j].target);
-        const char *display = chptr ? chptr->chname : ma->markers[j].target;
-
-        sendcmdto_one(&me, CMD_MARKREAD, link, "%s %s %s",
-                     accounts[i], display, ma->markers[j].ts);
-      }
-      MyFree(ma);
-    }
-  }
+  for (i = 0; i < n; i++)
+    mdsync_answer_item(link, seq, scope, &items[i]);
 
   sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
 
@@ -870,10 +780,10 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
   for (i = 0; i < n; i++) {
     const char *one[1];
 
-    if (!metadata_account_floor_in_force(accounts[i])
-        || !mdsync_pullback_due(link, accounts[i]))
+    if (!metadata_account_floor_in_force(items[i].account)
+        || !mdsync_pullback_due(link, items[i].account))
       continue;
-    one[0] = accounts[i];
+    one[0] = items[i].account;
     mdsync_send_pull(link, 0, 'R', one, 1);
   }
 }
@@ -1015,19 +925,20 @@ static int mdsync_pull_recent(const char *account, char scope)
   return (r->scope == 'A') || (r->scope == scope);
 }
 
-/** Send one "MD ? <seq> <scope> <acct>[,<acct>...]" pull request to
- * @a link: up to 16 comma-joined account names.  Shared by
+/** Send one "MD ? <seq> <scope> <acct>=<fp>[,<acct>=<fp>...]" pull request
+ * to @a link: up to MD_PULL_MAX_ACCOUNTS (8) comma-joined items.  Shared by
  * mdsync_on_attach (a single account, seq 0 -- unqueued, no reply
- * tracked) and Task 10's EOB queue (mdsync_eob_send_next, up to 16
- * accounts per batch, seq = that link's own outstanding request
- * number).  A no-op on a link that is not IRCv3-aware, matching every
- * other new MD form's guard (metadata_emit_versioned, mdsync_answer_pull):
- * an older fork peer would otherwise see a wire form it cannot parse.
+ * tracked) and Task 10's EOB queue (mdsync_eob_send_next, up to
+ * MD_PULL_MAX_ACCOUNTS accounts per batch, seq = that link's own
+ * outstanding request number).  A no-op on a link that is not
+ * IRCv3-aware, matching every other new MD form's guard
+ * (metadata_emit_versioned, mdsync_answer_pull): an older fork peer would
+ * otherwise see a wire form it cannot parse.
  * @param[in] link The directly-connected server to ask.
  * @param[in] seq The request's sequence number (0 = unqueued).
  * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
  * @param[in] accounts Account names to ask about.
- * @param[in] n Number of entries in @a accounts (1-16).
+ * @param[in] n Number of entries in @a accounts (1-MD_PULL_MAX_ACCOUNTS).
  */
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
                              char scope, const char * const *accounts, int n)
@@ -1051,7 +962,7 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
       joined[len++] = ',';
     memcpy(joined + len, accounts[i], alen);
     len += alen;
-    /* Task B4 sends the real fingerprint; "nothing held" until then. */
+    /* Task B5 sends the real fingerprint; "nothing held" until then. */
     memcpy(joined + len, fp0, sizeof(fp0) - 1);
     len += sizeof(fp0) - 1;
   }
@@ -1149,14 +1060,14 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
   return NULL;
 }
 
-/** Send @a link's next EOB batch (<=16 accounts, one scope), or --
- * once its queue is exhausted -- log the completion line and free it.
- * Called once by mdsync_link_eob() to start a sweep, and once more by
- * mdsync_on_pull_end() for every "MD . seq" that closes the previous
- * batch (W4 plan Task 10: "one outstanding request; the next batch
- * goes out only on MD . <outstanding seq>").  A batch never mixes
- * scope -- the wire form carries exactly one scope token -- so it
- * stops either at 16 entries or at the point (if any) where the
+/** Send @a link's next EOB batch (<=MD_PULL_MAX_ACCOUNTS accounts, one
+ * scope), or -- once its queue is exhausted -- log the completion line and
+ * free it.  Called once by mdsync_link_eob() to start a sweep, and once
+ * more by mdsync_on_pull_end() for every "MD . seq" that closes the
+ * previous batch (W4 plan Task 10: "one outstanding request; the next
+ * batch goes out only on MD . <outstanding seq>").  A batch never mixes
+ * scope -- the wire form carries exactly one scope token -- so it stops
+ * either at MD_PULL_MAX_ACCOUNTS entries or at the point (if any) where the
  * queued scope changes, even though the two scope blocks are built
  * contiguously by mdsync_link_eob().
  * @param[in] link The link being asked (unchanged across the sweep).

@@ -358,67 +358,6 @@ extern int md_chunk_feed(struct md_chunk *c, const char *account,
 extern void md_chunk_abandon(struct md_chunk *c, const char *account,
                               const char *stamp, const char *key, int more);
 
-/** Bounded top-N-by-stamp selection (fix round 1, 2026-11-02): where a
- * new row's stamp belongs among the up to @a cap rows a caller is
- * keeping, newest first out of however many a full account walk visits
- * -- the same "keep the newest, evict the oldest" shape
- * mdsync_marker_cb (ircd/metadata_sync.c) already uses for read
- * markers, generalized to compare by struct md_stamp (md_stamp_cmp)
- * instead of a timestamp string, and factored out here, pure, so it is
- * cmocka-testable on its own.
- *
- * This function touches no memory of its own: @a kept is read-only,
- * ascending by stamp (index 0 = oldest), length @a count. It decides
- * only WHERE @a incoming's stamp would land; the caller -- which alone
- * knows the shape of the payload (key, value, visibility, tombstone
- * flag) riding alongside each stamp -- performs the identical shift on
- * ITS OWN parallel array using the returned index, then writes the new
- * payload there (and, when @a count < @a cap, increments it):
- *
- *   - @a count < @a cap (room to spare): returns the insertion index
- *     in [0, count] among the ascending kept stamps; the caller shifts
- *     kept[idx..count-1] up by one to open the slot.
- *   - @a count == @a cap and @a incoming is not newer than kept[0] (the
- *     current oldest/smallest, ties included): returns -1 -- discard,
- *     the caller's array is left untouched.
- *   - @a count == @a cap and @a incoming IS newer than kept[0]: returns
- *     the index in [0, cap) incoming's payload belongs at once the
- *     caller has shifted kept[0..idx-1] down by one (evicting the old
- *     kept[0]).
- *
- * @param[in] kept Ascending-by-stamp array of the rows currently held.
- * @param[in] count Number of entries in @a kept (0 <= count <= cap).
- * @param[in] cap Capacity of the caller's array (> 0).
- * @param[in] incoming The candidate row's stamp.
- * @return an insertion index as described above, or -1 to discard.
- */
-extern int md_topn_place(const struct md_stamp *kept, int count, int cap,
-                         const struct md_stamp *incoming);
-
-/** md_topn_place plus the bookkeeping, over an index array instead of
- * the payloads (push-2 final fix wave, M-4): the caller keeps its
- * payloads (key, value, visibility, tombstone) in a pool of @a cap
- * slots that never move, and @a slot[i] names the pool slot of the row
- * at ordered position i.  This shifts only @a kept (the stamps) and
- * @a slot, never a payload, and returns the pool slot the caller writes
- * @a incoming's payload into:
- *
- *   - below the cap, the next unused slot (*@a count before the call;
- *     the slots in use are always 0..count-1), and *@a count grows;
- *   - at the cap, the slot of the row it evicts (the oldest, kept[0]);
- *   - -1 when @a incoming is not newer than the oldest kept row (ties
- *     included), or on a bad argument: nothing changes.
- *
- * @param[in,out] kept Ascending-by-stamp stamps of the rows held.
- * @param[in,out] slot Pool slot of each held row, by ordered position.
- * @param[in,out] count Number of rows held (0 <= *count <= cap).
- * @param[in] cap Capacity of @a kept, @a slot and the caller's pool.
- * @param[in] incoming The candidate row's stamp.
- * @return the pool slot to fill, or -1 to discard.
- */
-extern int md_topn_insert(struct md_stamp *kept, int *slot, int *count,
-                          int cap, const struct md_stamp *incoming);
-
 /** Does an account-store row with key @a key travel between servers
  * (pull replies, burst rows) and belong to a user's METADATA CLEAR?
  * (push-2 final fix wave, M-2.)  Not the internal keys:

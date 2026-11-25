@@ -2938,48 +2938,26 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
   unsigned long seq;
   char scope;
   struct md_pull_item items[MD_PULL_MAX_ACCOUNTS];
-  char *accounts[MD_PULL_MAX_ACCOUNTS];
-  int n, i;
+  int n;
 
   if (!MyConnect(cptr) || sptr != cptr || !IsServer(sptr))
     return 0;
 
-  /* The 16-accounts-per-request cap (the wire table's "MD ? ... <acct>
-   * [,<acct>...]", <=16) is also a plan-mandated bound to log on a hit.
-   * md_pull_parse folds "more than 16 names" into the same generic -1 as
-   * every other malformed field (bad seq, bad scope, a too-long name),
-   * so it alone can't tell us which one happened; count commas here --
-   * cheaply, without re-validating anything md_pull_parse already owns
-   * -- so only this specific, named cap gets its own L_WARNING instead
-   * of every malformed pull doing so. */
-  if (parc >= 5 && parv[4]) {
-    const char *p = parv[4];
-    int names = 1;
-
-    for (; *p; p++) {
-      if (*p == ',')
-        names++;
-    }
-    if (names > 16) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "ms_metadata: pull request from %C names %d accounts, "
-                "over the 16-account cap - dropped",
-                sptr, names);
-      return 0;
-    }
-  }
-
+  /* A refused request (an item without '=', more than
+   * MD_PULL_MAX_ACCOUNTS items, a bad seq, scope, fingerprint or
+   * continuation key) gets no answer, not even "MD .": logged once here,
+   * naming the link, since a fork peer never sends one. */
   n = md_pull_parse(parc, parv, &seq, &scope, items,
                     (int)(sizeof(items) / sizeof(items[0])));
-  if (n < 0)
+  if (n < 0) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "ms_metadata: malformed pull request from %C (at most %d "
+              "<account>=<fingerprint> items, or one <account>=+<key>) - "
+              "dropped", sptr, MD_PULL_MAX_ACCOUNTS);
     return 0;
+  }
 
-  /* Task B4 makes the answer act on each item's fingerprint or
-   * continuation key; until then every item gets today's answer. */
-  for (i = 0; i < n; i++)
-    accounts[i] = (char *)items[i].account;
-
-  mdsync_answer_pull(cptr, seq, scope, accounts, n);
+  mdsync_answer_pull(cptr, seq, scope, items, n);
   return 0;
 }
 

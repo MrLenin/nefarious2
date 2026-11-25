@@ -57,8 +57,9 @@ struct MdSyncLink {
 
   /** Task 10: this link's end-of-burst re-pull queue.  Built once by
    * mdsync_link_eob() (every attached account on the whole network,
-   * 'A'-scope entries first, then 'R'-scope), drained in <=16-account
-   * batches by mdsync_eob_send_next(), one batch in flight at a time.
+   * 'A'-scope entries first, then 'R'-scope), drained in batches of at
+   * most MD_PULL_MAX_ACCOUNTS (8) accounts by mdsync_eob_send_next(), one
+   * batch in flight at a time.
    * NULL when no sweep is in progress (also its state right after
    * mdsync_link_free() -- the queue dies with the link). */
   struct MdSyncEobEntry *eob_queue;
@@ -202,22 +203,33 @@ extern int metadata_session_addressable(struct Client *target);
 extern int metadata_client_write(struct Client *src, struct Client *target,
                                  const char *key, const char *value, int vis);
 
-/** Answer a hop-local "MD ?" pull request from @a link: for each of the
- * @a n account names in @a accounts, send every stored version (live row
- * or tombstone, up to 128) via metadata_emit_versioned(&me, link, NULL,
- * ...); when @a scope is 'A', also send up to 256 of that account's
- * newest-by-timestamp read markers as "MR account target ts" (the
- * channel's canonical spelling when the target names a live channel).
- * Finishes with "MD . seq" regardless of scope or whether anything else
- * was sent. A no-op when @a link is not IRCv3-aware.
+/** Most rows (live rows and deletion markers) one page of a pull answer
+ * sends for one account. */
+#define MDSYNC_PAGE_ROWS 128
+
+/** Answer a hop-local "MD ?" pull request from @a link, item by item.  A
+ * fingerprint item: when this server's fingerprint of the account
+ * (metadata_account_fingerprint()) equals the asker's, no rows; otherwise
+ * the account's first page.  A continuation item: the page after its key.
+ * A page is up to MDSYNC_PAGE_ROWS replicable rows in store key order, each
+ * sent via metadata_emit_versioned(&me, link, NULL, ...); a page that did
+ * not reach the end is followed by "MD + seq account last-key-sent".  When
+ * @a scope is 'A', a fingerprint item is followed by up to 256 of the
+ * account's newest-by-timestamp read markers as "MR account target ts"
+ * (the channel's canonical spelling when the target names a live channel).
+ * Finishes with "MD . seq" whatever else was sent; then pulls back, rows
+ * only, each account whose CLEAR floor is in force.  A no-op when @a link
+ * is not IRCv3-aware.
  * @param[in] link The server that asked (every line goes only to it).
- * @param[in] seq The request's sequence number, echoed back in "MD .".
+ * @param[in] seq The request's sequence number, echoed back in "MD +" and
+ *            "MD .".
  * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
- * @param[in] accounts Account names to answer for.
- * @param[in] n Number of entries in @a accounts.
+ * @param[in] items The request's items (md_pull_parse()).
+ * @param[in] n Number of entries in @a items.
  */
 extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
-                               char scope, char *accounts[], int n);
+                               char scope, const struct md_pull_item items[],
+                               int n);
 
 /** Notice an MD write that exceeded this server's METADATA limits for a
  * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that
@@ -300,11 +312,12 @@ extern void mdsync_note_pulled(const char *account, char scope);
  * already satisfied it; this relinking link still needs asking), 'A'
  * entries first, then 'R', and immediately calls mdsync_note_pulled on
  * each so a near-simultaneous attach pull does not also ask for it.
- * Sends the first <=16-account "MD ? <seq> <scope> ..." batch itself;
- * mdsync_on_pull_end sends the rest, one batch in flight at a time.  A
- * no-op when @a link is not IRCv3-aware, storage is unavailable, or no
- * account is attached anywhere.  The queue is freed with the link
- * (mdsync_link_free) if it never finishes draining.
+ * Sends the first "MD ? <seq> <scope> ..." batch (at most
+ * MD_PULL_MAX_ACCOUNTS accounts) itself; mdsync_on_pull_end sends the
+ * rest, one batch in flight at a time.  A no-op when @a link is not
+ * IRCv3-aware, storage is unavailable, or no account is attached anywhere.
+ * The queue is freed with the link (mdsync_link_free) if it never finishes
+ * draining.
  * @param[in] link The directly-connected server that just finished its
  *            burst to us.
  */
