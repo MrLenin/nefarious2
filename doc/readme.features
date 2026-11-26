@@ -3250,12 +3250,22 @@ shorter value here is read as STALE_AFTER, so a server back within that
 limit can still be told of every deletion it missed.  0 keeps the
 records for ever.
 
-Use the same METADATA_TOMBSTONE_TTL, and the same STALE_AFTER, on every
-fork server.  Fork servers compare a fingerprint of each account's
-metadata, and the fingerprint counts deletion records: servers that
-purge them at different times disagree about such an account until the
-later one has purged its own as well, and in that time every exchange
-about the account (below) sends its rows again.
+Use the same METADATA_TOMBSTONE_TTL on every fork server, and the same
+STALE_AFTER on every fork server (the two settings need not be equal to
+each other).  Fork servers compare a fingerprint of each account's
+metadata, and the fingerprint counts deletion records.  A deletion
+record past its lifetime still counts, and is still sent to a server
+that asks, until the periodic purge (hourly by default,
+METADATA_PURGE_FREQUENCY) removes it.  A server that has already purged
+a record takes it back from a server that still holds it, stores it and
+passes it on.  The purges of different servers run at different
+moments, so even with equal settings two servers can disagree about an
+account between their purges: an exchange about the account in that
+time (below) sends its rows both ways and brings the purged record back
+on the server that had purged it.  Servers with different lifetimes
+disagree in this way for as long as the lifetimes differ.  The cost is
+extra catch-up traffic for an account that logs in, or meets a relink,
+in such a window; no value comes out wrong.
 
 How fork servers keep an account's metadata in step: when a direct link
 ends its burst, this server asks that link about every account it knows
@@ -3267,7 +3277,10 @@ is answered with its rows, 128 at a time, until the end.  When a client
 logs in, here or elsewhere, this server asks its links about the account
 the same way (at most once a minute per account).  Each server logs the
 end of the exchange with a link as "metadata sync with <server>: <n>
-accounts in <n> requests, <n> pages (<n> in step, <n> rows)".
+accounts in <n> requests, <n> pages (<n> in step, <n> rows)".  An account
+whose stored rows (live keys and deletion records together) number more
+than 4096 has no fingerprint: it is never found the same on both sides,
+and every exchange about it sends all its rows, 128 at a time.
 
 A server with its metadata store open leaves out of the link burst a
 logged-in user's keys that count against METADATA_MAX_KEYS
@@ -3277,9 +3290,10 @@ display-name, homepage, pronouns, status), the keys that follow user
 modes (umode.*, chathistory.nostorage, chathistory.pm,
 draft/persistence/hold), the other draft/persistence/ keys, every key of
 a client with no account, and channel metadata.  So between the end of
-the burst and the end of the exchange, a remote user's keys that count
-against the cap are not yet up to date on the receiving server: a GET
-there answers from the rows it already held for the account (the value
+the burst and the end of the exchange, an account's keys that count
+against the cap are not yet up to date on the receiving server, for the
+account's users there as for its users elsewhere: a GET there answers
+from the rows it already held for the account (the value
 from before a split, a key deleted elsewhere still present, or not set
 for a key it never held).  Measured on the test bed, with both servers
 under valgrind: 300 keys of one account arrived within about 10 seconds
@@ -3291,7 +3305,19 @@ burst, live, or in answer to a pull) and does not relay them.
 
 Upgrade note: this exchange is a change to the protocol between fork
 servers.  Upgrade every fork server in one window: until both ends of a
-link run it, neither catches up with the other.
+link run it, neither catches up with the other.  Such a link stays up
+and changes made while it is up still cross it, but neither side
+receives what it missed before the link, and the keys that count
+against the cap, which the upgraded side leaves out of its burst, never
+reach the other.  The
+upgraded server refuses the other's requests and logs "ms_metadata:
+malformed pull request from <server> ... - dropped (<n> more not
+logged)", at most once per link every 30 seconds; its own requests go
+unanswered, so its exchange with that link never logs its closing line,
+and the requests it makes when a client logs in are logged as expired
+("metadata sync with <server>: chain of account <name> expired before
+its answer ended ...", also at most once per link every 30 seconds).
+The other server refuses the upgraded one's requests without a log line.
 
 STALE_AFTER
  * Type: integer
