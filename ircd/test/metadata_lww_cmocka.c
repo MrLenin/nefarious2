@@ -1441,6 +1441,61 @@ static void test_chain0_second_ask(void **state)
   free(t);
 }
 
+/* A spurious extra "MD . 0" marks a chain whose continuation is still out
+ * finished.  A new ask of another account takes an empty slot, not that
+ * chain's, and the chain's continuation, when it comes, is still followed. */
+static void test_chain0_spare_slot_is_empty_first(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a", 'R', 100, &why, dropped));   /* 1 */
+  assert_string_equal(t->slot[0].account, "a");
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "a", "k1", 100));             /* 2 */
+  assert_int_equal(0, md_chain0_ended(t));     /* answer 1 */
+  assert_int_equal(0, md_chain0_ended(t));     /* the extra close */
+  /* another account's ask: an empty slot, a's chain left where it is */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "b", 'R', 100, &why, dropped));   /* 3 */
+  assert_int_equal(MD_C0_KEPT, why);
+  assert_string_equal(dropped, "");
+  assert_string_equal(t->slot[0].account, "a");
+  assert_string_equal(t->slot[1].account, "b");
+  /* a's continuation answers: a row, then more */
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "a", "k2", 100));             /* 4 */
+  assert_string_equal(t->slot[0].last, "k2");
+  free(t);
+}
+
+/* With no empty slot, a new chain takes the finished one asked first. */
+static void test_chain0_spare_slot_finished_oldest(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16], name[16];
+  int why, i;
+  (void)state;
+
+  for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
+    snprintf(name, sizeof(name), "a%d", i);
+    assert_int_equal(MD_C0_ASK, c0ask(t, name, 'R', 100, &why, dropped));
+  }
+  /* every answer ends, none with MD +: all finished; the slot that ended
+   * last (the highest index) asked last */
+  for (i = 0; i < MD_CHAIN0_SLOTS; i++)
+    assert_int_equal(0, md_chain0_ended(t));
+  /* a finished chain asked again later sits in slot 0 with a newer ask */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a0", 'R', 101, &why, dropped));
+  assert_int_equal(0, md_chain0_ended(t));
+  assert_int_equal(MD_C0_ASK, c0ask(t, "z", 'R', 102, &why, dropped));
+  assert_int_equal(MD_C0_KEPT, why);
+  assert_string_equal(t->slot[0].account, "a0");   /* not the first index */
+  assert_string_equal(t->slot[1].account, "z");    /* the lowest ask number */
+  free(t);
+}
+
 /* A running chain asked ttl or more ago is reaped (and reported once); a
  * finished one is not. */
 static void test_chain0_reap_expired(void **state)
@@ -1538,6 +1593,8 @@ int main(void)
     cmocka_unit_test(test_chain0_no_progress_stops),
     cmocka_unit_test(test_chain0_empty_continuation_stops),
     cmocka_unit_test(test_chain0_second_ask),
+    cmocka_unit_test(test_chain0_spare_slot_is_empty_first),
+    cmocka_unit_test(test_chain0_spare_slot_finished_oldest),
     cmocka_unit_test(test_chain0_reap_expired),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

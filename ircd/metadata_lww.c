@@ -970,7 +970,8 @@ int md_chain0_ask(struct md_chain0_table *t, const char *account,
                   char scope, unsigned long ask_no, time_t now,
                   time_t ttl, char *dropped, size_t dlen, int *why)
 {
-  struct md_chain0 *own = NULL, *spare = NULL, *expired = NULL, *oldest = NULL;
+  struct md_chain0 *own = NULL, *empty = NULL, *spare = NULL, *expired = NULL;
+  struct md_chain0 *oldest = NULL;
   struct md_chain0 *use;
   size_t alen;
   int i;
@@ -993,8 +994,16 @@ int md_chain0_ask(struct md_chain0_table *t, const char *account,
       own = c;
       break;
     }
-    if (!c->account[0] || !c->live) {
-      if (!spare)
+    /* A spare slot is an empty one first, then the finished chain asked
+     * first.  A chain counted finished may still have a continuation out
+     * (an extra "MD . 0" from the peer finishes it early): taking the
+     * first finished slot in index order dropped such a chain without a
+     * word while empty slots were left. */
+    if (!c->account[0]) {
+      if (!empty)
+        empty = c;
+    } else if (!c->live) {
+      if (!spare || c->ask_no < spare->ask_no)
         spare = c;
     } else if (!md_chain0_running(c, now, ttl)) {
       if (!expired)
@@ -1018,6 +1027,8 @@ int md_chain0_ask(struct md_chain0_table *t, const char *account,
 
   if (own)
     use = own;
+  else if (empty)
+    use = empty;
   else if (spare)
     use = spare;
   else if (expired)
@@ -1120,10 +1131,13 @@ void md_chain0_row(struct md_chain0_table *t, const char *account)
 
   if (!t || !account || t->ended >= t->sent)
     return;   /* no answer underway */
+  /* The account's chain running or finished, as md_chain0_more() finds it:
+   * one counted finished by an extra "MD . 0" still has its continuation's
+   * rows counted, or its next "MD +" would read as an empty page. */
   for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
     struct md_chain0 *c = &t->slot[i];
 
-    if (c->account[0] && c->live && !strcmp(c->account, account)) {
+    if (c->account[0] && !strcmp(c->account, account)) {
       c->rows++;
       return;
     }

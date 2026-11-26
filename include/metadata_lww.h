@@ -526,8 +526,8 @@ enum {
  * less than @a ttl ago) that covers @a scope ('A' covers both) means no
  * ask: MD_C0_SKIP.  One at scope R asked again at A: MD_C0_DUP, the slot
  * marks the second ask and covers A.  Otherwise the chain starts in the
- * account's own slot, else a free or finished one, else an expired one,
- * else the oldest running one.  When a running chain leaves its slot for
+ * account's own slot, else an empty one, else the finished one asked
+ * first, else an expired one, else the oldest running one.  When a running chain leaves its slot for
  * it, its account is copied to @a dropped and @a *why says how.
  * @return MD_C0_ASK, MD_C0_SKIP or MD_C0_DUP. */
 extern int md_chain0_ask(struct md_chain0_table *t, const char *account,
@@ -562,7 +562,8 @@ extern int md_chain0_more(struct md_chain0_table *t, const char *account,
  * @return 0, or -1 for a close with no request outstanding (ignored). */
 extern int md_chain0_ended(struct md_chain0_table *t);
 
-/** Count a row of folded @a account toward its running chain's answer. */
+/** Count a row of folded @a account toward its chain's answer (the chain
+ * running or finished, as md_chain0_more() finds it). */
 extern void md_chain0_row(struct md_chain0_table *t, const char *account);
 
 /** Free one running chain asked @a ttl or more ago, copying its account.
