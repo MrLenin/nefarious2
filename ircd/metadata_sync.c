@@ -584,6 +584,12 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
  * (W4 plan Bounds: "MDSYNC_PULL_INTERVAL"). */
 #define MDSYNC_PULL_INTERVAL 60
 
+/** Least time between two logged lines of one kind about one link
+ * (struct MdSyncLink's md_log_throttle members): the ones between are
+ * counted, and the count goes with the next line -- a peer cannot flood
+ * the log with them. */
+#define MDSYNC_NOTICE_INTERVAL 30
+
 static void mdsync_pull_key(char *out, const char *account);
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
                              char scope, const char * const *accounts, int n,
@@ -930,7 +936,7 @@ static int mdsync_pull_recent(const char *account, char scope)
 
 /** Let @a account's next attach pull ask again: its entry in the attach-pull
  * window (mdsync_note_pulled()) is aged out.  Called when a sequence-0
- * chain of the account was dropped with pages outstanding, so what it
+ * chain of the account left its slot before its answer ended, so what it
  * lacks is asked for on its next attach rather than only after the window
  * or at the next relink.  No entry: nothing to do. */
 static void mdsync_forget_pulled(const char *account)
@@ -943,17 +949,35 @@ static void mdsync_forget_pulled(const char *account)
     r->at = 0;   /* open addressing: the slot stays, outside the window */
 }
 
-/** A sequence-0 chain of @a account on @a link left its slot with pages
- * possibly outstanding (md_chain0_ask(), md_chain0_reap()): say so, and let
- * the account's next attach ask again. */
+/** A sequence-0 chain of @a account on @a link left its slot before its
+ * answer ended (md_chain0_ask(): the slot reused, the table full, or
+ * expired; md_chain0_reap(): expired): let the account's next attach ask
+ * again, and say so -- at most once per link per MDSYNC_NOTICE_INTERVAL,
+ * with a count of the rest.  What was outstanding is said as the table
+ * knows it: pages only when the chain had followed an "MD +" and that
+ * continuation's answer had not ended (the _PAGES reasons); otherwise the
+ * first answer.  The 128-slot table fills, for example, when a netjoin
+ * relayed through a link that is not bursting attaches more accounts than
+ * that in one read, before any "MD . 0" returns. */
 static void mdsync_chain0_dropped(struct Client *link, const char *account,
                                   int why)
 {
-  log_write(LS_SYSTEM, L_INFO, 0,
-            "metadata sync with %C: chain for %s dropped with pages "
-            "outstanding (%s)", link, account,
-            why == MD_C0_EVICTED ? "evicted" : "expired");
+  struct MdSyncLink *st = mdsync_link_state(link);
+  unsigned int held = 0;
+  int pages = (why == MD_C0_EVICTED_PAGES || why == MD_C0_EXPIRED_PAGES);
+  int reused = (why == MD_C0_EVICTED || why == MD_C0_EVICTED_PAGES);
+
   mdsync_forget_pulled(account);
+  if (st && !md_log_due(&st->dropped_log, CurrentTime, MDSYNC_NOTICE_INTERVAL,
+                        &held))
+    return;
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "metadata sync with %C: %s of account %s %s before its answer "
+            "ended (%s) - asked again at its next attach (%u more not "
+            "logged)", link, reused ? "chain slot" : "chain", account,
+            reused ? "reused for another account's ask" : "expired",
+            pages ? "pages outstanding"
+                  : "its first answer still outstanding", held);
 }
 
 /** Drop @a st's sequence-0 chains asked MDSYNC_PULL_INTERVAL or more ago
@@ -962,10 +986,44 @@ static void mdsync_chain0_dropped(struct Client *link, const char *account,
 static void mdsync_chain0_reap(struct Client *link, struct MdSyncLink *st)
 {
   char account[ACCOUNTLEN + 1];
+  int why;
 
   while (md_chain0_reap(&st->chain0, CurrentTime, MDSYNC_PULL_INTERVAL,
-                        account, sizeof(account)))
-    mdsync_chain0_dropped(link, account, MD_C0_EXPIRED);
+                        account, sizeof(account), &why))
+    mdsync_chain0_dropped(link, account, why);
+}
+
+/** @a account cannot be named in a pull request to @a link
+ * (md_pull_account_wire_ok(): the peer would refuse the whole request,
+ * silently): it is not asked.  Logged at L_WARNING, at most once per link
+ * per MDSYNC_NOTICE_INTERVAL, with a count of the rest. */
+static void mdsync_badname_notice(struct Client *link, const char *account)
+{
+  struct MdSyncLink *st = mdsync_link_state(link);
+  unsigned int held = 0;
+
+  if (st && !md_log_due(&st->badname_log, CurrentTime, MDSYNC_NOTICE_INTERVAL,
+                        &held))
+    return;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "mdsync: account %s cannot be named in a pull request to %C "
+            "(an '=', ',' or space, a leading ':', or over %d bytes) - not "
+            "asked (%u more not logged)", account, link, MD_PULL_ACCOUNT_MAX,
+            held);
+}
+
+void mdsync_refused_pull_notice(struct Client *link)
+{
+  struct MdSyncLink *st = mdsync_link_state(link);
+  unsigned int held = 0;
+
+  if (st && !md_log_due(&st->refused_log, CurrentTime, MDSYNC_NOTICE_INTERVAL,
+                        &held))
+    return;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "ms_metadata: malformed pull request from %C (at most %d "
+            "<account>=<fingerprint> items, or one <account>=+<key>) - "
+            "dropped (%u more not logged)", link, MD_PULL_MAX_ACCOUNTS, held);
 }
 
 /** Write @a account's fingerprint text into @a buf (MD_FP_BUFSIZE bytes).
@@ -1000,6 +1058,8 @@ static void mdsync_fp_text(const char *account, char *buf, size_t len)
  *    as the line is built (mdsync_fp_text());
  *  - "MD ? <seq> R <acct>=+<after>" when @a after is set: the next page of
  *    one account (@a n is 1, the scope R whatever @a scope says).
+ * An account name md_pull_account_wire_ok() refuses is left out (the peer
+ * would refuse the whole request), with a rate-limited warning.
  * At sequence 0 (an attach pull or a pull-back: untracked on the wire) each
  * account of a fingerprint ask goes through md_chain0_ask(): an account
  * whose chain covering @a scope is already running on @a link is left out
@@ -1033,6 +1093,11 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
   if (after) {
     if (n != 1)
       return;
+    /* Unreachable: a continuation names an account already asked. */
+    if (!md_pull_account_wire_ok(accounts[0])) {
+      mdsync_badname_notice(link, accounts[0]);
+      return;
+    }
     sendcmdto_one(&me, CMD_METADATA, link, "? %lu R %s=+%s", seq,
                   accounts[0], after);
     return;
@@ -1053,8 +1118,11 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
     size_t alen = strlen(accounts[i]);
     size_t flen;
 
-    if (alen > ACCOUNTLEN)
-      continue;   /* unreachable: callers pass account names */
+    /* Before the chain table: a name not sent takes no slot. */
+    if (!md_pull_account_wire_ok(accounts[i])) {
+      mdsync_badname_notice(link, accounts[i]);
+      continue;
+    }
     if (st) {
       char key[ACCOUNTLEN + 1], dropped[ACCOUNTLEN + 1];
       int why;
@@ -1341,6 +1409,13 @@ void mdsync_link_eob(struct Client *link)
       continue;
 
     mdsync_pull_key(key, account);
+    /* A name the request form cannot carry is never queued: the whole
+     * request naming it would be refused, and the sweep would wait for
+     * its "MD ." for good. */
+    if (!md_pull_account_wire_ok(key)) {
+      mdsync_badname_notice(link, key);
+      continue;
+    }
     /* A held ghost is still MyConnect (bouncer hold/revive keeps the
      * local Client around) -- counts as local here exactly as
      * mdsync_on_attach's own scope rule does. */
@@ -1504,30 +1579,21 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
   mdsync_eob_send_next(link, st);
 }
 
-/** Least time between two logged "MD + 0" lines from one link that match
- * no pull in progress (the ones between are counted, not logged). */
-#define MDSYNC_NOCHAIN_LOG_INTERVAL 30
-
 /** Log an "MD + 0" from @a link for @a account that no sequence-0 chain
- * takes: once per link per MDSYNC_NOCHAIN_LOG_INTERVAL at L_INFO, with how
- * many were not logged since -- a peer cannot flood the log with them. */
+ * takes: once per link per MDSYNC_NOTICE_INTERVAL at L_INFO, with how many
+ * were not logged since. */
 static void mdsync_nochain_notice(struct Client *link, const char *account)
 {
   struct MdSyncLink *st = mdsync_link_state(link);
+  unsigned int held = 0;
 
-  if (st && st->nochain_last
-      && (CurrentTime - st->nochain_last) < MDSYNC_NOCHAIN_LOG_INTERVAL) {
-    st->nochain_quiet++;
+  if (st && !md_log_due(&st->nochain_log, CurrentTime, MDSYNC_NOTICE_INTERVAL,
+                        &held))
     return;
-  }
   log_write(LS_SYSTEM, L_INFO, 0,
             "metadata sync with %C: MD + 0 for account %s matches no pull "
             "of it in progress - dropped (%u more not logged)",
-            link, account, st ? st->nochain_quiet : 0U);
-  if (st) {
-    st->nochain_last = CurrentTime;
-    st->nochain_quiet = 0;
-  }
+            link, account, held);
 }
 
 /** A chain of @a account on @a link ends without its next page: the key

@@ -428,6 +428,8 @@ extern int md_fp_parse(const char *text, struct md_fp *out);
 
 /** At most this many accounts in one pull request. */
 #define MD_PULL_MAX_ACCOUNTS 8
+/** Longest account name a pull request or an "MD +" line carries. */
+#define MD_PULL_ACCOUNT_MAX 15
 
 /** One account asked for in an "MD ?" request. */
 struct md_pull_item {
@@ -441,7 +443,8 @@ struct md_pull_item {
  * parv[4] a comma-separated list of 1..@a max (at most
  * MD_PULL_MAX_ACCOUNTS) items, each "<account>=<fp>" (an md_fp_parse text)
  * or "<account>=+<key>" (a continuation: rows after <key>).  An account is
- * 1-15 bytes; an item without '=' is malformed.  A continuation must be
+ * a name md_pull_account_wire_ok() accepts; an item without '=' is
+ * malformed.  A continuation must be
  * the only item and needs scope "R"; its key runs to the end of parv[4]
  * (commas included) and must pass md_wire_key_valid.
  *
@@ -459,8 +462,9 @@ struct md_pull_item {
 extern int md_pull_parse(int parc, char *parv[], unsigned long *seq,
                          char *scope, struct md_pull_item items[], int max);
 
-/** Parse "MD + <seq> <acct> <key>" (parv[2] seq, parv[3] a 1-15 byte
- * account, parv[4] a key md_wire_key_valid accepts).  The outputs point
+/** Parse "MD + <seq> <acct> <key>" (parv[2] seq, parv[3] an account
+ * md_pull_account_wire_ok() accepts, parv[4] a key md_wire_key_valid
+ * accepts).  The outputs point
  * into @a parv and are written only on success.
  * @return 0 on success, -1 if malformed. */
 extern int md_pull_more_parse(int parc, char *parv[], unsigned long *seq,
@@ -477,7 +481,7 @@ extern unsigned int md_eob_table_size(unsigned int accounts);
 /** Slots in one link's table of sequence-0 page chains. */
 #define MD_CHAIN0_SLOTS 128
 /** Longest account name a chain holds (the pull parser's limit). */
-#define MD_CHAIN0_ACCOUNT_MAX 15
+#define MD_CHAIN0_ACCOUNT_MAX MD_PULL_ACCOUNT_MAX
 
 /** One account's chain of pages asked of one link at sequence 0 (an attach
  * pull or a pull-back: no request tracking on the wire).  Answers on a link
@@ -513,11 +517,19 @@ enum {
                   *   running chain keeps its place */
 };
 
-/** Why a chain left its slot (md_chain0_ask(), md_chain0_reap()). */
+/** Why a chain left its slot (md_chain0_ask(), md_chain0_reap()), and what
+ * was outstanding: the chain's first answer, or (the _PAGES forms) the
+ * answer to a continuation it asked after following an "MD +". */
 enum {
   MD_C0_KEPT = 0,
-  MD_C0_EXPIRED,   /**< asked @a ttl or more ago, an answer still underway */
-  MD_C0_EVICTED    /**< the oldest running chain, the table full */
+  MD_C0_EXPIRED,       /**< asked @a ttl or more ago, its first answer
+                         *   still underway */
+  MD_C0_EVICTED,       /**< the oldest running chain, the table full, its
+                         *   first answer still underway */
+  MD_C0_EXPIRED_PAGES, /**< as MD_C0_EXPIRED, a continuation's answer
+                         *   underway */
+  MD_C0_EVICTED_PAGES  /**< as MD_C0_EVICTED, a continuation's answer
+                         *   underway */
 };
 
 /** A sequence-0 fingerprint ask numbered @a ask_no (md_chain0_table::sent
@@ -527,8 +539,11 @@ enum {
  * ask: MD_C0_SKIP.  One at scope R asked again at A: MD_C0_DUP, the slot
  * marks the second ask and covers A.  Otherwise the chain starts in the
  * account's own slot, else an empty one, else the finished one asked
- * first, else an expired one, else the oldest running one.  When a running chain leaves its slot for
- * it, its account is copied to @a dropped and @a *why says how.
+ * first, else an expired one, else the oldest running one.  When a running
+ * chain leaves its slot for it, its account is copied to @a dropped and
+ * @a *why says how and what was outstanding (MD_C0_EVICTED or
+ * MD_C0_EXPIRED when its first answer was, the _PAGES form when the
+ * answer to a continuation it asked was).
  * @return MD_C0_ASK, MD_C0_SKIP or MD_C0_DUP. */
 extern int md_chain0_ask(struct md_chain0_table *t, const char *account,
                          char scope, unsigned long ask_no, time_t now,
@@ -566,9 +581,46 @@ extern int md_chain0_ended(struct md_chain0_table *t);
  * running or finished, as md_chain0_more() finds it). */
 extern void md_chain0_row(struct md_chain0_table *t, const char *account);
 
-/** Free one running chain asked @a ttl or more ago, copying its account.
+/** Free one running chain asked @a ttl or more ago, copying its account;
+ * @a *why (when not NULL) is MD_C0_EXPIRED if its first answer was still
+ * outstanding, MD_C0_EXPIRED_PAGES if a continuation's answer was.
  * @return 1 if one was freed, 0 if none is left. */
 extern int md_chain0_reap(struct md_chain0_table *t, time_t now, time_t ttl,
-                          char *account, size_t alen);
+                          char *account, size_t alen, int *why);
+
+/* ------------------------------------------------------------------ */
+/* Rate-limited log lines                                              */
+/* ------------------------------------------------------------------ */
+
+/** One kind of log line limited to one line per interval (per link, in
+ * the ircd), with a count of the ones held back.  Zeroed = nothing logged
+ * yet. */
+struct md_log_throttle {
+  time_t last;           /**< when the last line was logged */
+  unsigned int quiet;    /**< lines held back since then */
+  unsigned char logged;  /**< a line has been logged */
+};
+
+/** Whether a line of @a th may be logged at @a now: the first one always,
+ * then one each @a interval seconds (also when the clock went back past
+ * the last line).  On 1, @a *held gets how many were held back since the
+ * last line logged, and the count starts again; on 0 this one is counted.
+ * @return 1 to log the line now, 0 to hold it back. */
+extern int md_log_due(struct md_log_throttle *th, time_t now, time_t interval,
+                      unsigned int *held);
+
+/* ------------------------------------------------------------------ */
+/* Account names in a pull request                                     */
+/* ------------------------------------------------------------------ */
+
+/** Whether @a name can be one account item of an "MD ?" request, or the
+ * account of an "MD +" line, as md_pull_parse() and md_pull_more_parse()
+ * read them: 1 to 15 bytes, no '=' or ',' (the request's separators), no
+ * space, CR or LF (they end a P10 parameter or the line), and not starting
+ * with ':' (a parameter so started is read as the line's last).  The asker
+ * sends no account this refuses, and both parsers refuse such an item, so
+ * the two agree on every name.
+ * @return 1 if @a name can be carried, 0 if not (NULL included). */
+extern int md_pull_account_wire_ok(const char *name);
 
 #endif /* INCLUDED_metadata_lww_h */

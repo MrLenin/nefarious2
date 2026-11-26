@@ -1512,10 +1512,10 @@ static void test_chain0_reap_expired(void **state)
   assert_int_equal(MD_C0_FOLLOW, c0more(t, "run", "k", 100));
   assert_int_equal(0, md_chain0_ended(t));   /* run's answer 1 */
   assert_int_equal(0, md_chain0_ended(t));   /* fin's answer: done */
-  assert_int_equal(0, md_chain0_reap(t, 100 + C0TTL - 1, C0TTL, acct, sizeof(acct)));
-  assert_int_equal(1, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct)));
+  assert_int_equal(0, md_chain0_reap(t, 100 + C0TTL - 1, C0TTL, acct, sizeof(acct), &why));
+  assert_int_equal(1, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct), &why));
   assert_string_equal(acct, "run");
-  assert_int_equal(0, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct)));
+  assert_int_equal(0, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct), &why));
   assert_int_equal(MD_C0_NOCHAIN, c0more(t, "run", "l", 100 + C0TTL));
   /* an expired running chain taken by a new ask is reported too */
   assert_int_equal(MD_C0_ASK, c0ask(t, "e", 'R', 200, &why, dropped));
@@ -1523,6 +1523,160 @@ static void test_chain0_reap_expired(void **state)
   assert_int_equal(MD_C0_EXPIRED, why);
   assert_string_equal(dropped, "e");
   free(t);
+}
+
+/* A chain that leaves its slot says what was outstanding: its first
+ * answer, or (after it followed an "MD +") a continuation's.  Evicted. */
+static void test_chain0_evicted_first_or_pages(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16], name[16];
+  int why, i;
+  (void)state;
+
+  /* p follows an MD +: its continuation (ask 2) is out */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "p", 'R', 100, &why, dropped));   /* 1 */
+  md_chain0_row(t, "p");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "p", "k", 100));              /* 2 */
+  assert_int_equal(0, md_chain0_ended(t));                               /* answer 1 */
+  /* 127 more chains, each with its first answer out: the table is full */
+  for (i = 1; i < MD_CHAIN0_SLOTS; i++) {
+    snprintf(name, sizeof(name), "q%d", i);
+    assert_int_equal(MD_C0_ASK, c0ask(t, name, 'R', 100, &why, dropped));
+    assert_int_equal(MD_C0_KEPT, why);
+  }
+  /* the oldest running chain is p (ask 2): pages were outstanding */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "x", 'R', 101, &why, dropped));
+  assert_int_equal(MD_C0_EVICTED_PAGES, why);
+  assert_string_equal(dropped, "p");
+  /* then q1 (ask 3): only its first answer was */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "y", 'R', 101, &why, dropped));
+  assert_int_equal(MD_C0_EVICTED, why);
+  assert_string_equal(dropped, "q1");
+  free(t);
+}
+
+/* The same distinction for a chain that expired, reaped or taken by an ask. */
+static void test_chain0_expired_first_or_pages(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16], acct[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "first", 'R', 100, &why, dropped)); /* 1: never answered */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "paged", 'R', 100, &why, dropped)); /* 2 */
+  md_chain0_row(t, "paged");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "paged", "k", 100));           /* 3 */
+  why = -1;
+  assert_int_equal(1, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct), &why));
+  assert_string_equal(acct, "first");
+  assert_int_equal(MD_C0_EXPIRED, why);
+  why = -1;
+  assert_int_equal(1, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct), &why));
+  assert_string_equal(acct, "paged");
+  assert_int_equal(MD_C0_EXPIRED_PAGES, why);
+  assert_int_equal(0, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct), NULL));
+
+  /* an expired chain with a continuation out, taken by a new ask */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "e", 'R', 200, &why, dropped));
+  md_chain0_row(t, "e");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "e", "k", 200));
+  assert_int_equal(MD_C0_ASK, c0ask(t, "e", 'R', 200 + C0TTL, &why, dropped));
+  assert_int_equal(MD_C0_EXPIRED_PAGES, why);
+  assert_string_equal(dropped, "e");
+  free(t);
+}
+
+/* One line per interval, the rest counted and reported with the next. */
+static void test_log_due(void **state)
+{
+  struct md_log_throttle a, b;
+  unsigned int held = 99;
+  (void)state;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  assert_int_equal(1, md_log_due(&a, 100, 30, &held));   /* the first */
+  assert_int_equal(0, (int)held);
+  assert_int_equal(0, md_log_due(&a, 100, 30, &held));
+  assert_int_equal(0, md_log_due(&a, 115, 30, &held));
+  assert_int_equal(0, md_log_due(&a, 129, 30, &held));
+  /* another kind (or another link) is its own */
+  assert_int_equal(1, md_log_due(&b, 129, 30, &held));
+  assert_int_equal(0, (int)held);
+  held = 99;
+  assert_int_equal(1, md_log_due(&a, 130, 30, &held));   /* the interval is up */
+  assert_int_equal(3, (int)held);
+  assert_int_equal(0, md_log_due(&a, 131, 30, &held));
+  /* a clock that went back does not silence it */
+  held = 99;
+  assert_int_equal(1, md_log_due(&a, 50, 30, &held));
+  assert_int_equal(1, (int)held);
+  assert_int_equal(0, md_log_due(&a, 51, 30, &held));
+  /* the first line at time 0 still counts as logged */
+  memset(&a, 0, sizeof(a));
+  assert_int_equal(1, md_log_due(&a, 0, 30, &held));
+  assert_int_equal(0, md_log_due(&a, 1, 30, &held));
+  /* a NULL count is allowed */
+  assert_int_equal(0, md_log_due(&a, 2, 30, NULL));
+  assert_int_equal(1, md_log_due(&a, 30, 30, NULL));
+}
+
+/* An account name the pull can carry, and the parsers agree with the asker
+ * on every name: "<name>=<fp>" parses back to the name exactly when the
+ * asker would send it, and so does "MD + <seq> <name> <key>". */
+static void test_pull_account_wire_ok(void **state)
+{
+  static const char *ok[] = {
+    "a", "aaaaaaaaaaaaaaa", "Foo-bar_1", "a|b", "a:b", "[x]", "a+b", "a.b"
+  };
+  static const char *bad[] = {
+    "", "aaaaaaaaaaaaaaaa", "a=b", "a,b", "a b", ":ab", "a\r", "a\n", "=",
+    ",", ":"
+  };
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  char line[64];
+  size_t i;
+  (void)state;
+
+  assert_int_equal(0, md_pull_account_wire_ok(NULL));
+  for (i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+    assert_int_equal(1, md_pull_account_wire_ok(ok[i]));
+    snprintf(line, sizeof(line), "%s=0.0000000000000000", ok[i]);
+    assert_int_equal(1, pp("7", "A", line, it, 8, &seq, &scope));
+    assert_string_equal(it[0].account, ok[i]);
+    /* and as a second item */
+    snprintf(line, sizeof(line), "z=0.0000000000000000,%s=0.0000000000000000", ok[i]);
+    assert_int_equal(2, pp("7", "A", line, it, 8, &seq, &scope));
+    assert_string_equal(it[1].account, ok[i]);
+  }
+  for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    print_message("refused: \"%s\"\n", bad[i]);
+    assert_int_equal(0, md_pull_account_wire_ok(bad[i]));
+    snprintf(line, sizeof(line), "%s=0.0000000000000000", bad[i]);
+    assert_int_equal(-1, pp("7", "A", line, it, 8, &seq, &scope));
+    snprintf(line, sizeof(line), "z=0.0000000000000000,%s=0.0000000000000000", bad[i]);
+    assert_int_equal(-1, pp("7", "A", line, it, 8, &seq, &scope));
+  }
+  /* MD + reads its account by the same rule */
+  {
+    char cmd[] = "MD", tgt[] = "+", s[] = "7", key[] = "seance/s127";
+    char abuf[32];
+    char *parv[5] = { cmd, tgt, s, abuf, key };
+    const char *a, *k;
+
+    for (i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+      snprintf(abuf, sizeof(abuf), "%s", ok[i]);
+      assert_int_equal(0, md_pull_more_parse(5, parv, &seq, &a, &k));
+    }
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+      snprintf(abuf, sizeof(abuf), "%s", bad[i]);
+      assert_int_equal(-1, md_pull_more_parse(5, parv, &seq, &a, &k));
+    }
+  }
 }
 
 int main(void)
@@ -1596,6 +1750,10 @@ int main(void)
     cmocka_unit_test(test_chain0_spare_slot_is_empty_first),
     cmocka_unit_test(test_chain0_spare_slot_finished_oldest),
     cmocka_unit_test(test_chain0_reap_expired),
+    cmocka_unit_test(test_chain0_evicted_first_or_pages),
+    cmocka_unit_test(test_chain0_expired_first_or_pages),
+    cmocka_unit_test(test_log_due),
+    cmocka_unit_test(test_pull_account_wire_ok),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

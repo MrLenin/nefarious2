@@ -2944,16 +2944,14 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
     return 0;
 
   /* A refused request (an item without '=', more than
-   * MD_PULL_MAX_ACCOUNTS items, a bad seq, scope, fingerprint or
-   * continuation key) gets no answer, not even "MD .": logged once here,
-   * naming the link, since a fork peer never sends one. */
+   * MD_PULL_MAX_ACCOUNTS items, a bad seq, scope, account name,
+   * fingerprint or continuation key) gets no answer, not even "MD .":
+   * logged, naming the link, at most once per link per 30 s with a count
+   * (a fork peer of an older pull form sends one per attach). */
   n = md_pull_parse(parc, parv, &seq, &scope, items,
                     (int)(sizeof(items) / sizeof(items[0])));
   if (n < 0) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: malformed pull request from %C (at most %d "
-              "<account>=<fingerprint> items, or one <account>=+<key>) - "
-              "dropped", sptr, MD_PULL_MAX_ACCOUNTS);
+    mdsync_refused_pull_notice(sptr);
     return 0;
   }
 

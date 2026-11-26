@@ -719,7 +719,7 @@ int md_pull_parse(int parc, char *parv[], unsigned long *seq, char *scope,
       }
     }
     /* No '=' in the item: malformed (also an empty item). */
-    if (!eq || eq == start || (size_t)(eq - start) > 15)
+    if (!eq || eq == start || (size_t)(eq - start) > MD_PULL_ACCOUNT_MAX)
       return -1;
     if (count >= max)
       return -1;
@@ -733,10 +733,12 @@ int md_pull_parse(int parc, char *parv[], unsigned long *seq, char *scope,
       if (parv[3][0] == 'A' || eq[2] == '\0' ||
           !md_wire_key_valid(eq + 2))
         return -1;
+      *eq = '\0';
+      if (!md_pull_account_wire_ok(start))
+        return -1;
       cont = 1;
       it->after = eq + 2;
       count++;
-      *eq = '\0';
       break;
     }
 
@@ -754,6 +756,8 @@ int md_pull_parse(int parc, char *parv[], unsigned long *seq, char *scope,
       *p = save;
     }
     *eq = '\0';
+    if (!md_pull_account_wire_ok(start))
+      return -1;
     count++;
     if (*p == '\0')
       break;
@@ -773,7 +777,6 @@ int md_pull_more_parse(int parc, char *parv[], unsigned long *seq,
                        const char **account, const char **key)
 {
   unsigned long useq;
-  size_t alen;
 
   if (!parv || parc < 5 || !seq || !account || !key)
     return -1;
@@ -781,8 +784,7 @@ int md_pull_more_parse(int parc, char *parv[], unsigned long *seq,
     return -1;
   if (!parv[3] || !parv[4])
     return -1;
-  alen = strlen(parv[3]);
-  if (alen == 0 || alen > 15)
+  if (!md_pull_account_wire_ok(parv[3]))
     return -1;
   if (!md_wire_key_valid(parv[4]))
     return -1;
@@ -953,6 +955,16 @@ static int md_chain0_running(const struct md_chain0 *c, time_t now, time_t ttl)
   return c->account[0] && c->live && (now - c->at) < ttl;
 }
 
+/** Whether @a c's outstanding answer is a continuation's: the chain has
+ * followed an "MD +" (it holds a last key) and that continuation's answer
+ * has not ended.  Otherwise what is outstanding is a first answer (the
+ * chain's own, or a second ask's). */
+static int md_chain0_paged(const struct md_chain0_table *t,
+                           const struct md_chain0 *c)
+{
+  return c->last[0] && c->ask_no > t->ended;
+}
+
 static void md_chain0_copy_name(char *dst, size_t dlen, const char *src)
 {
   size_t n;
@@ -1037,9 +1049,15 @@ int md_chain0_ask(struct md_chain0_table *t, const char *account,
     use = oldest;
 
   if (use->account[0] && use->live) {
-    /* A chain that may still have pages coming leaves its slot. */
-    if (why)
-      *why = md_chain0_running(use, now, ttl) ? MD_C0_EVICTED : MD_C0_EXPIRED;
+    /* A chain that may still have an answer coming leaves its slot. */
+    if (why) {
+      int paged = md_chain0_paged(t, use);
+
+      if (md_chain0_running(use, now, ttl))
+        *why = paged ? MD_C0_EVICTED_PAGES : MD_C0_EVICTED;
+      else
+        *why = paged ? MD_C0_EXPIRED_PAGES : MD_C0_EXPIRED;
+    }
     md_chain0_copy_name(dropped, dlen, use->account);
   }
 
@@ -1145,20 +1163,68 @@ void md_chain0_row(struct md_chain0_table *t, const char *account)
 }
 
 int md_chain0_reap(struct md_chain0_table *t, time_t now, time_t ttl,
-                   char *account, size_t alen)
+                   char *account, size_t alen, int *why)
 {
   int i;
 
+  if (why)
+    *why = MD_C0_KEPT;
   if (!t)
     return 0;
   for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
     struct md_chain0 *c = &t->slot[i];
 
     if (c->account[0] && c->live && !md_chain0_running(c, now, ttl)) {
+      if (why)
+        *why = md_chain0_paged(t, c) ? MD_C0_EXPIRED_PAGES : MD_C0_EXPIRED;
       md_chain0_copy_name(account, alen, c->account);
       memset(c, 0, sizeof(*c));
       return 1;
     }
   }
   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rate-limited log lines                                              */
+/* ------------------------------------------------------------------ */
+
+int md_log_due(struct md_log_throttle *th, time_t now, time_t interval,
+               unsigned int *held)
+{
+  if (!th)
+    return 0;
+  if (th->logged && now >= th->last && (now - th->last) < interval) {
+    th->quiet++;
+    return 0;
+  }
+  if (held)
+    *held = th->quiet;
+  th->last = now;
+  th->quiet = 0;
+  th->logged = 1;
+  return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Account names in a pull request                                     */
+/* ------------------------------------------------------------------ */
+
+int md_pull_account_wire_ok(const char *name)
+{
+  size_t n;
+
+  if (!name || !name[0] || name[0] == ':')
+    return 0;
+  for (n = 0; name[n]; n++) {
+    if (n >= MD_PULL_ACCOUNT_MAX)
+      return 0;
+    switch (name[n]) {
+    case '=': case ',': case ' ': case '\r': case '\n':
+      return 0;
+    default:
+      break;
+    }
+  }
+  return 1;
 }

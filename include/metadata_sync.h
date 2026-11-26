@@ -108,9 +108,16 @@ struct MdSyncLink {
    * requests sent and answers ended (md_chain0_*() in metadata_lww.c).  A
    * chain holds its slot only while an answer of it may be underway. */
   struct md_chain0_table chain0;
-  time_t nochain_last;          /**< CurrentTime of the last logged "MD + 0"
-                                  *   that found no chain (0 = none yet) */
-  unsigned int nochain_quiet;   /**< such lines not logged since then */
+
+  /** Log lines about this link held to one per MDSYNC_NOTICE_INTERVAL
+   * (md_log_due()), each with a count of the ones held back: an "MD + 0"
+   * no chain takes; a sequence-0 chain that left its slot with an answer
+   * outstanding; an account name a pull to it cannot carry; a pull
+   * request from it refused as malformed. */
+  struct md_log_throttle nochain_log;
+  struct md_log_throttle dropped_log;
+  struct md_log_throttle badname_log;
+  struct md_log_throttle refused_log;
 
   /** Review b4: the accounts this server pulled back from this link after
    * answering its pull of an account we hold a CLEAR floor for, with when
@@ -270,6 +277,14 @@ extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
                                char scope, const struct md_pull_item items[],
                                int n);
 
+/** Log a pull request from @a link refused as malformed (md_pull_parse()
+ * failed; it gets no answer): at L_WARNING, once per link per 30 s, with a
+ * count of the refusals not logged since.  A fork server of an older pull
+ * form sends one such request per attach of a shared account.
+ * @param[in] link The direct link the request came on.
+ */
+extern void mdsync_refused_pull_notice(struct Client *link);
+
 /** Notice an MD write that exceeded this server's METADATA limits for a
  * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that
  * fits our buffer, and a key count under the target holder's ceiling,
@@ -393,8 +408,9 @@ extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
  * at once ("MD ? 0 R <account>=+<key>") for an account with a chain asked
  * within MDSYNC_PULL_INTERVAL; a chain is held only while an answer of it
  * may be underway ("MD . 0" ends them in order, md_chain0_ended()), and a
- * running one dropped (evicted from a full table, or expired) is logged at
- * L_INFO and its attach-pull window cleared so its next attach asks again.
+ * running one dropped (its slot reused from a full table, or expired) has
+ * its attach-pull window cleared so its next attach asks again, and is
+ * logged at L_INFO, at most once per link per 30 s with a count of the rest.
  * An "MD + 0" no chain takes is logged at L_INFO, at most once per link per
  * 30 s with a count of the rest.
  * At the sequence of @a link's end-of-burst request in flight, for an
