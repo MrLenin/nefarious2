@@ -624,6 +624,18 @@ int server_finish_burst(struct Client *cptr)
              * stored on every server (metadata audit 2026-11-23).  A read
              * error sends nothing either: a pull fills the gap. */
             if (metadata_lmdb_is_available()) {
+              /* A key that counts toward the cap stays out of the burst
+               * (metadata settings store design, section 4): an account
+               * may hold hundreds.  The peer's end-of-burst sweep
+               * (mdsync_link_eob(), at our EB) asks us, fingerprint
+               * first and a page at a time, about every account attached
+               * on its side -- this user's among them, introduced by the
+               * N above -- and brings whatever differs.  The keys outside
+               * the cap (draft/persistence/, mode-synced, registry) still
+               * go here: the peer reads them while this burst is still
+               * arriving (bouncer, modes, display). */
+              if (metadata_key_counts(entry->key, 0))
+                continue;
               if (metadata_account_get_version(account, entry->key, &v,
                                                valbuf, sizeof(valbuf)) != 0)
                 continue;
