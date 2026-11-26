@@ -53,6 +53,16 @@ Channel, nick and account names are case-insensitive under the casemapping, but 
 - Left unfolded on purpose: `bouncer_sessions` (opaque ids), webpush (canonical accounts only), multiline content (msgid keys).
 - `by_time` / `by_owner` (the chathistory trim engine's time and owner indexes, 2026-11) fold the target name they embed too — `htc_bt_key`/`htc_owner_key` (`history_trim_codec.c`) call `db_casefold_bytes()` themselves — but **neither is in `history_init`'s `cfs[]` migration list**: both keys start with binary (a big-endian ms timestamp, an owner key), not a plain name prefix, so there is no unfolded legacy spelling to rewrite — every row in them has been folded from birth.
 
+## Account metadata between fork servers (code map)
+
+Wire, rules and log lines: the `p10-protocol` skill, "Account metadata pull between fork servers".
+
+- `ircd/metadata_lww.c` (pure, no store; CMocka `ircd/test/metadata_lww_cmocka.c`): the account fingerprint (`md_fp_*`), request parsing (`md_pull_parse`, `md_pull_more_parse`), the per-link table of sequence-0 page chains (`md_chain0_*`).
+- `ircd/metadata.c`: `metadata_account_foreach_version_from()` walks an account's live rows and deletion markers merged into one store key order, strictly after a key; a store error mid-walk returns -1, never a short count. `metadata_key_cmp()` is that order (the asker checks a continuation key with it). `metadata_account_fingerprint()` folds the walk into a fingerprint (unknown past `MDSYNC_FP_MAX_VISIT` = 4096 rows).
+- `ircd/metadata_sync.c`: answering (`mdsync_answer_pull`: nothing for an equal fingerprint, else pages of `MDSYNC_PAGE_ROWS` = 128 rows with `MD +` between them), asking (`mdsync_send_pull`, the one builder of `MD ?`), the attach pull (`mdsync_on_attach`, called from `metadata_load_account()`), the end-of-burst sweep (`mdsync_link_eob` from `m_endburst.c`, then `mdsync_eob_send_next` / `mdsync_on_pull_end` / `mdsync_on_pull_more`, one request in flight) and row counting (`mdsync_note_row`, from the stamped-row receiver in `m_metadata.c`).
+- **The burst does not carry a logged-in user's capped keys.** `server_finish_burst()` (`s_serv.c`), with a store open, skips each key of a logged-in user for which `metadata_key_counts()` is nonzero (`draft/webpush/` keys included). The peer's sweep brings them page by page: it covers every account with a user attached anywhere it can see, remote ones included, so each side asks about the users the other side's burst introduced. Registry keys, mode-synced keys, `draft/persistence/` rows, the keys of a client with no account and channel rows are still burst. A key that must be readable while the burst is still arriving has to stay outside the cap, or it waits for the sweep.
+- Account rows need the store on the receiver: without one `metadata_account_merge()` fails, and `ms_metadata_stamped()` neither applies nor relays the row (only a row that fails the receive check, `metadata_check_received()`, is relayed unchanged, as on every server).
+
 ## Config File Parsing
 
 ### Block ordering (CRITICAL)

@@ -3250,6 +3250,49 @@ shorter value here is read as STALE_AFTER, so a server back within that
 limit can still be told of every deletion it missed.  0 keeps the
 records for ever.
 
+Use the same METADATA_TOMBSTONE_TTL, and the same STALE_AFTER, on every
+fork server.  Fork servers compare a fingerprint of each account's
+metadata, and the fingerprint counts deletion records: servers that
+purge them at different times disagree about such an account until the
+later one has purged its own as well, and in that time every exchange
+about the account (below) sends its rows again.
+
+How fork servers keep an account's metadata in step: when a direct link
+ends its burst, this server asks that link about every account it knows
+a user of, its own users' and the other side's, with its fingerprint of
+what it holds for each.  The accounts with a user on this server are
+asked about first, the accounts with only users elsewhere after them.
+An account the link holds the same is answered with nothing; any other
+is answered with its rows, 128 at a time, until the end.  When a client
+logs in, here or elsewhere, this server asks its links about the account
+the same way (at most once a minute per account).  Each server logs the
+end of the exchange with a link as "metadata sync with <server>: <n>
+accounts in <n> requests, <n> pages (<n> in step, <n> rows)".
+
+A server with its metadata store open leaves out of the link burst a
+logged-in user's keys that count against METADATA_MAX_KEYS
+(draft/webpush/ keys among them); those arrive by the exchange.  The
+burst still carries the IRCv3 registry keys (avatar, bot, color,
+display-name, homepage, pronouns, status), the keys that follow user
+modes (umode.*, chathistory.nostorage, chathistory.pm,
+draft/persistence/hold), the other draft/persistence/ keys, every key of
+a client with no account, and channel metadata.  So between the end of
+the burst and the end of the exchange, a remote user's keys that count
+against the cap are not yet up to date on the receiving server: a GET
+there answers from the rows it already held for the account (the value
+from before a split, a key deleted elsewhere still present, or not set
+for a key it never held).  Measured on the test bed, with both servers
+under valgrind: 300 keys of one account arrived within about 10 seconds
+of the relink.  The time grows with the number of accounts and keys.
+
+The exchange needs the metadata store on every fork server.  A fork
+server without one does not apply the account rows it receives (in the
+burst, live, or in answer to a pull) and does not relay them.
+
+Upgrade note: this exchange is a change to the protocol between fork
+servers.  Upgrade every fork server in one window: until both ends of a
+link run it, neither catches up with the other.
+
 STALE_AFTER
  * Type: integer
  * Default: 1209600
