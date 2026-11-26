@@ -387,7 +387,7 @@ int md_wire_key_valid(const char *key)
      * md_prefix_eq_ci() above and would instead fall through to the
      * ordinary-key rule below, where ':' is not in the allowed
      * character set either.) */
-    if (len > 127)
+    if (len > MD_WIRE_KEY_MAX)
       return 0;
     for (i = 0; i < len; i++) {
       unsigned char c = (unsigned char)key[i];

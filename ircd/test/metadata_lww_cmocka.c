@@ -801,6 +801,13 @@ static void test_pull_parse_persistence_key(void **state)
   assert_int_equal(1, pp("3", "R", "a1=+draft/persistence/x,y", it, 8,
                          &seq, &scope));
   assert_string_equal(it[0].after, "draft/persistence/x,y");
+
+  /* ... so what reads as a second item after it is part of the key: a
+   * continuation is the only item. */
+  assert_int_equal(1, pp("9", "R", "a1=+draft/persistence/x,a2=0.0000000000000000",
+                         it, 8, &seq, &scope));
+  assert_string_equal(it[0].account, "a1");
+  assert_string_equal(it[0].after, "draft/persistence/x,a2=0.0000000000000000");
 }
 
 static void test_pull_more_parse_ok(void **state)

@@ -1027,6 +1027,14 @@ extern int metadata_account_foreach_version_from(const char *account,
                        int (*cb)(const char *key, const struct md_version *v, void *arg),
                        void *arg);
 
+/** Compare two metadata keys in the store's order -- the order
+ * metadata_account_foreach_version_from() walks an account's rows in: both
+ * folded as the store folds a key, then bytewise, a key before every longer
+ * key it begins.
+ * @return <0, 0 or >0 as @a a sorts before, with or after @a b.
+ */
+extern int metadata_key_cmp(const char *a, const char *b);
+
 /** Fingerprint @a account's replicable rows (md_key_replicable(); live rows
  * and deletion markers) as the store keys them.
  * @param[in] account Account name.

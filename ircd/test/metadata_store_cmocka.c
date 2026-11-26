@@ -1303,6 +1303,34 @@ static void walk_from_null_is_whole(void **state)
   assert_int_equal(w.tomb[0], 0);
 }
 
+/* The key order a pull's continuation check uses is the walk's own: the
+ * keys a walk visits come out strictly ascending under metadata_key_cmp,
+ * folded, and a key sorts before every longer key it begins. */
+static void key_order_is_the_walks(void **state)
+{
+  struct walk_seen w;
+  int i;
+
+  (void)state;
+  fp_put("wo", "k10", "v", 100);
+  fp_put("wo", "K2", "v", 100);        /* stored folded: "k2" */
+  fp_put("wo", "k1", "v", 100);
+  fp_put("wo", "j", "v", 100);
+  fp_put("wo", "k1a", NULL, 200);      /* a marker takes its key's place */
+  memset(&w, 0, sizeof(w));
+  assert_int_equal(metadata_account_foreach_version_from("wo", NULL, walk_cb, &w), 5);
+  for (i = 1; i < w.n; i++)
+    assert_true(metadata_key_cmp(w.keys[i - 1], w.keys[i]) < 0);
+  assert_string_equal(w.keys[0], "j");
+  assert_string_equal(w.keys[4], "k2");
+
+  assert_int_equal(metadata_key_cmp("k2", "K2"), 0);   /* folded */
+  assert_true(metadata_key_cmp("k1", "k10") < 0);      /* a prefix first */
+  assert_true(metadata_key_cmp("k10", "k1") > 0);
+  assert_true(metadata_key_cmp("k10", "k2") < 0);      /* bytes, not numbers */
+  assert_true(metadata_key_cmp("draft/persistence/x,y", "draft/persistence/x-") < 0);
+}
+
 /* A store error is an error, never the end of the rows. */
 static void a_store_error_in_a_walk_is_an_error(void **state)
 {
@@ -1968,6 +1996,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(walk_from_resumes_after_key, setup, teardown),
     cmocka_unit_test_setup_teardown(walk_from_null_is_whole, setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_error_in_a_walk_is_an_error, setup, teardown),
+    cmocka_unit_test_setup_teardown(key_order_is_the_walks, setup, teardown),
     cmocka_unit_test(who_may_view),
     cmocka_unit_test(who_may_write),
     cmocka_unit_test_setup_teardown(a_stranger_is_told_only_of_a_public_row, setup, teardown),

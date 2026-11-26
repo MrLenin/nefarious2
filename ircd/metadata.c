@@ -99,6 +99,36 @@ struct md_stamp metadata_stamp_now(void)
   return st;
 }
 
+/** The store's order of two folded keys: their bytes, then their length
+ * (a key before every longer key it begins).  The order an account walk
+ * visits its rows in (metadata_account_foreach_version_from()). */
+static int md_keybytes_cmp(const char *a, size_t alen,
+                           const char *b, size_t blen)
+{
+  size_t n = alen < blen ? alen : blen;
+  int r = memcmp(a, b, n);
+
+  if (r)
+    return r;
+  return alen < blen ? -1 : alen > blen ? 1 : 0;
+}
+
+int metadata_key_cmp(const char *a, const char *b)
+{
+  char fa[MD_WIRE_KEY_MAX + 1], fb[MD_WIRE_KEY_MAX + 1];
+  size_t alen = strlen(a), blen = strlen(b);
+
+  /* A key longer than any the wire carries is compared on its first
+   * MD_WIRE_KEY_MAX bytes; the callers pass wire-valid keys. */
+  if (alen > MD_WIRE_KEY_MAX)
+    alen = MD_WIRE_KEY_MAX;
+  if (blen > MD_WIRE_KEY_MAX)
+    blen = MD_WIRE_KEY_MAX;
+  db_casefold_bytes(fa, a, alen);
+  db_casefold_bytes(fb, b, blen);
+  return md_keybytes_cmp(fa, alen, fb, blen);
+}
+
 #ifdef USE_ROCKSDB
 #include "db_cursor.h"
 #include "db_env.h"
@@ -1058,12 +1088,7 @@ static int mdwalk_open(struct mdwalk_cur *c, struct db_cf *cf, int live,
 /** Order of two walk positions: the key bytes (the store's own order). */
 static int mdwalk_cmp(const struct mdwalk_cur *a, const struct mdwalk_cur *b)
 {
-  size_t n = a->klen < b->klen ? a->klen : b->klen;
-  int r = memcmp(a->key, b->key, n);
-
-  if (r)
-    return r;
-  return a->klen < b->klen ? -1 : a->klen > b->klen ? 1 : 0;
+  return md_keybytes_cmp(a->key, a->klen, b->key, b->klen);
 }
 
 /** Visit every live row and every tombstone stored for @a account, in store

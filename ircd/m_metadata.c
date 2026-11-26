@@ -3016,6 +3016,32 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   return 0;
 }
 
+/** MD +: more of an account's rows follow the key named, in the answer to
+ * a pull this server sent (mdsync_answer_pull()'s "MD + seq acct key").
+ * Hop-local like "MD ?" and "MD ." (ms_metadata_pull): accepted only from
+ * the direct link it answers for, never relayed.  A malformed line is
+ * dropped at L_DEBUG, as a pull-end's is.
+ * @param[in] cptr The link whose answer this is (must equal @a sptr).
+ */
+static int ms_metadata_pull_more(struct Client *cptr, struct Client *sptr,
+                                 int parc, char *parv[])
+{
+  unsigned long seq;
+  const char *account, *key;
+
+  if (!MyConnect(cptr) || sptr != cptr || !IsServer(sptr))
+    return 0;
+
+  if (md_pull_more_parse(parc, parv, &seq, &account, &key) < 0) {
+    log_write(LS_SYSTEM, L_DEBUG, 0,
+              "ms_metadata: malformed MD + from %C - ignored", sptr);
+    return 0;
+  }
+
+  mdsync_on_pull_more(cptr, seq, account, key);
+  return 0;
+}
+
 /** MD =account: the W4 stamped account-metadata row (classify,
  * md_wire_key_valid, md_stamp_parse, the forward-clock-skew refusal,
  * chunk reassembly on the LINK's state, the limits rule every other
@@ -3104,6 +3130,10 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   chunk_rc = md_chunk_feed(chunk, account_name, stamp_text, wire_key, vis, more, piece);
   if (chunk_rc != MD_CHUNK_DONE)
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
+
+  /* A whole row: counted toward the link's end-of-burst pull in flight
+   * when it answers one (the sweep's completion log line only). */
+  mdsync_note_row(cptr, sptr, account_name);
 
   /* Checked once, on the whole row, against one reading of the clock. */
   if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
@@ -3386,7 +3416,7 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
     return ms_metadata_pull_end(cptr, sptr, parc, parv);
 
   if (kind == MD_T_PULL_MORE)
-    return 0;   /* "MD +": handled by Task B5; ignored until then */
+    return ms_metadata_pull_more(cptr, sptr, parc, parv);
 
   /* An unclassifiable target (bare sigil, empty, trailing garbage
    * after "?"/".") is simply dropped. */

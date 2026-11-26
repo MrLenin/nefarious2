@@ -224,6 +224,9 @@ extern int md_clock_decode(const char *buf, size_t len, struct md_stamp *s,
  */
 extern int md_wire_key_valid(const char *key);
 
+/** The longest key md_wire_key_valid() accepts (a draft/persistence/ key). */
+#define MD_WIRE_KEY_MAX 127
+
 /** What kind of target an MD command's first parameter names. */
 enum md_target_kind {
   MD_T_NICK,             /**< An ordinary nick/client target. */

@@ -37,6 +37,38 @@ struct MdSyncEobEntry {
 /** Size of a link's pull-back ring (MdSyncLink.pullback). */
 #define MDSYNC_PULLBACK_RING 64
 
+/** Slots in a link's table of sequence-0 page chains (MdSyncLink.chain0). */
+#define MDSYNC_CHAIN0_SLOTS 128
+
+/** Task B5: one account of the end-of-burst sweep's current batch, as its
+ * pages are followed.  The batch's fingerprint ask puts every account of it
+ * in flight; an "MD +" for one records the key to ask after (@a next), and
+ * once the answer ends each recorded key is asked for, one request at a
+ * time, before the queue's next batch. */
+struct MdSyncPullAcct {
+  char account[ACCOUNTLEN + 1];     /**< folded (mdsync_pull_key()) */
+  char last[MD_WIRE_KEY_MAX + 1];   /**< the last key asked after; "" = only
+                                      *   the fingerprint ask so far */
+  char next[MD_WIRE_KEY_MAX + 1];   /**< the key "MD +" named in the answer in
+                                      *   flight, to ask after next; "" none */
+  unsigned int rows;                /**< rows received in the answer in flight */
+  unsigned char in_flight;          /**< part of the request in flight */
+  unsigned char stopped;            /**< a continuation that did not move
+                                      *   past @a last was refused: no further
+                                      *   ask for it in this sweep */
+};
+
+/** Task B5: one account asked at sequence 0 (an attach pull, a pull-back):
+ * the request is not tracked, so "MD + 0 <acct> <key>" is followed only for
+ * an account asked here within MDSYNC_PULL_INTERVAL, and only past the last
+ * key asked after.  "" account = a free slot. */
+struct MdSyncChain0 {
+  char account[ACCOUNTLEN + 1];     /**< folded (mdsync_pull_key()) */
+  char last[MD_WIRE_KEY_MAX + 1];   /**< the last key asked after; "" = only
+                                      *   the fingerprint ask so far */
+  time_t at;                        /**< when last asked */
+};
+
 struct MdSyncLink {
   struct md_chunk chunk;  /**< reassembly state for a `+`-continued row */
   /** The channel this link is bursting that lost on TS to ours (its
@@ -70,8 +102,23 @@ struct MdSyncLink {
                                       *   (0 means "unqueued", mdsync_on_attach) */
   unsigned long eob_outstanding_seq; /**< the one in-flight request's
                                         *   sequence number, 0 = none */
-  unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
-                                      *   sweep, for the completion log line */
+  unsigned int eob_requests_sent;  /**< "MD ?" requests sent so far this
+                                      *   sweep (continuations included), for
+                                      *   the completion log line */
+  /** Task B5: the accounts of the batch whose pages are being followed
+   * (at most MD_PULL_MAX_ACCOUNTS), and the sweep's counts for its
+   * completion log line. */
+  struct MdSyncPullAcct eob_pull[MD_PULL_MAX_ACCOUNTS];
+  unsigned int eob_pull_n;         /**< entries of eob_pull in use */
+  unsigned int eob_in_step;        /**< fingerprint asks answered with no row
+                                      *   and no "MD +" (in step, or the
+                                      *   answerer's walk failed) */
+  unsigned int eob_rows;           /**< rows received for the sweep's asks */
+  unsigned int eob_pages;          /**< answers that carried a row */
+
+  /** Task B5: sequence-0 page chains (mdsync_on_pull_more()); a full table
+   * gives up its oldest chain. */
+  struct MdSyncChain0 chain0[MDSYNC_CHAIN0_SLOTS];
 
   /** Review b4: the accounts this server pulled back from this link after
    * answering its pull of an account we hold a CLEAR floor for, with when
@@ -281,10 +328,13 @@ extern void mdsync_limit_notice(struct Client *link, const char *target,
  * (Task 10's EOB queue re-pulls it once the burst ends instead).  Skips
  * when @a account was already pulled within MDSYNC_PULL_INTERVAL at a
  * scope that covers this one (mdsync_note_pulled's table).  Otherwise
- * sends "MD ? 0 <scope> <account>" (seq 0: unqueued, Task 10's EOB queue
- * numbers its own requests) to every directly-connected IRCv3-aware
- * server link not itself mid-burst.  Replies come back through the
- * existing "=account" row receiver and ms_markread.
+ * sends "MD ? 0 <scope> <account>=<fingerprint>" (seq 0: unqueued, Task
+ * 10's EOB queue numbers its own requests; the fingerprint is this
+ * server's, computed as the line is built) to every directly-connected
+ * IRCv3-aware server link not itself mid-burst.  Replies come back through
+ * the existing "=account" row receiver and ms_markread; an "MD + 0" in one
+ * is followed at once (mdsync_on_pull_more()).  An answer with no rows is
+ * never taken as proof of being in step: nothing is cached from it.
  * @param[in] cptr The client that just attached @a account.
  * @param[in] account Account name.
  */
@@ -312,9 +362,15 @@ extern void mdsync_note_pulled(const char *account, char scope);
  * already satisfied it; this relinking link still needs asking), 'A'
  * entries first, then 'R', and immediately calls mdsync_note_pulled on
  * each so a near-simultaneous attach pull does not also ask for it.
- * Sends the first "MD ? <seq> <scope> ..." batch (at most
- * MD_PULL_MAX_ACCOUNTS accounts) itself; mdsync_on_pull_end sends the
- * rest, one batch in flight at a time.  A no-op when @a link is not
+ * Sends the first "MD ? <seq> <scope> <acct>=<fp>,..." batch (at most
+ * MD_PULL_MAX_ACCOUNTS accounts, each with this server's fingerprint)
+ * itself; mdsync_on_pull_end sends the rest, one request in flight at a
+ * time -- first the next page of each account whose answer ended with
+ * "MD +", then the next batch.  The dedup table is sized by
+ * md_eob_table_size() of the attached clients counted first, so no
+ * account is left out.  The completion line, logged at L_INFO once the
+ * queue drains, reads "metadata sync with <link>: <n> accounts in <n>
+ * requests, <n> pages (<n> in step, <n> rows)".  A no-op when @a link is not
  * IRCv3-aware, storage is unavailable, or no account is attached anywhere.
  * The queue is freed with the link (mdsync_link_free) if it never finishes
  * draining.
@@ -325,9 +381,10 @@ extern void mdsync_link_eob(struct Client *link);
 
 /** Handle "MD . <seq>" from @a link: if @a seq matches @a link's one
  * outstanding EOB re-pull request (mdsync_link_eob /
- * mdsync_on_pull_end's own previous call), clear it and send the
- * queue's next batch, if any remain, logging the L_INFO completion
- * line once the queue is empty.  A @a seq that does not match the
+ * mdsync_on_pull_end's own previous call), count its answer for the
+ * completion line, clear it and send the next request -- a page an
+ * "MD +" in the answer asked for, else the queue's next batch -- logging
+ * the L_INFO completion line once nothing remains.  A @a seq that does not match the
  * outstanding one (including when @a link has no queue at all, e.g.
  * it never ran Task 9/10 or has nothing to ask) is a stray or stale
  * reply and is ignored, logged at L_DEBUG only -- never a sign of a
@@ -336,5 +393,35 @@ extern void mdsync_link_eob(struct Client *link);
  * @param[in] seq The sequence number it echoed back.
  */
 extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
+
+/** Handle "MD + <seq> <account> <key>" from @a link (a direct server link;
+ * the caller checks): more of @a account's rows follow @a key.  At
+ * sequence 0 (an attach pull or a pull-back, untracked) the next page is
+ * asked for at once ("MD ? 0 R <account>=+<key>"), for an account this
+ * server asked @a link about within MDSYNC_PULL_INTERVAL.  At the sequence
+ * of @a link's end-of-burst request in flight, for an account of that
+ * request, the key is recorded and asked for once the answer ends
+ * (mdsync_on_pull_end()).  A key that does not sort after the last key
+ * asked after for the account (metadata_key_cmp()) is not followed and
+ * ends that account's chain, logged at L_WARNING; anything else that
+ * matches no ask is dropped, logged at L_DEBUG.
+ * @param[in] link The link the line arrived on.
+ * @param[in] seq The answer's sequence number.
+ * @param[in] account The account, as the answer spells it.
+ * @param[in] key The last key the answer sent (md_wire_key_valid()).
+ */
+extern void mdsync_on_pull_more(struct Client *link, unsigned long seq,
+                                const char *account, const char *key);
+
+/** Count a whole "MD =account" row from @a link toward its end-of-burst
+ * request in flight, for the sweep's completion log line: counted when
+ * @a sptr is the link itself and @a account is one of that request's.
+ * Nothing else is affected.
+ * @param[in] link The link the row arrived on.
+ * @param[in] sptr The row's origin.
+ * @param[in] account The row's account.
+ */
+extern void mdsync_note_row(struct Client *link, struct Client *sptr,
+                            const char *account);
 
 #endif /* INCLUDED_metadata_sync_h */
