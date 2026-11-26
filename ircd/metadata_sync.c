@@ -587,7 +587,7 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
 static void mdsync_pull_key(char *out, const char *account);
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
                              char scope, const char * const *accounts, int n,
-                             const char *after);
+                             const char *after, const char * const *fps);
 
 /** Review b4: may this server pull @a account back from @a link now --
  * not pulled back from it within MDSYNC_PULL_INTERVAL?  Records it when
@@ -787,7 +787,7 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
         || !mdsync_pullback_due(link, items[i].account))
       continue;
     one[0] = items[i].account;
-    mdsync_send_pull(link, 0, 'R', one, 1, NULL);
+    mdsync_send_pull(link, 0, 'R', one, 1, NULL, NULL);
   }
 }
 
@@ -928,84 +928,84 @@ static int mdsync_pull_recent(const char *account, char scope)
   return (r->scope == 'A') || (r->scope == scope);
 }
 
-/** Find @a link's sequence-0 chain for the folded account @a key, asked
- * within MDSYNC_PULL_INTERVAL, or NULL.  Read-only: never allocates the
- * link's state. */
-static struct MdSyncChain0 *mdsync_chain0_find(struct Client *link,
-                                               const char *key)
+/** Let @a account's next attach pull ask again: its entry in the attach-pull
+ * window (mdsync_note_pulled()) is aged out.  Called when a sequence-0
+ * chain of the account was dropped with pages outstanding, so what it
+ * lacks is asked for on its next attach rather than only after the window
+ * or at the next relink.  No entry: nothing to do. */
+static void mdsync_forget_pulled(const char *account)
 {
-  struct MdSyncLink *st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
-  unsigned int i;
+  char key[ACCOUNTLEN + 1];
+  struct mdsync_pull_record *r;
 
-  if (!st)
-    return NULL;
-  for (i = 0; i < MDSYNC_CHAIN0_SLOTS; i++) {
-    struct MdSyncChain0 *c = &st->chain0[i];
-
-    if (c->account[0] && !strcmp(c->account, key)
-        && (CurrentTime - c->at) < MDSYNC_PULL_INTERVAL)
-      return c;
-  }
-  return NULL;
+  mdsync_pull_key(key, account);
+  if ((r = mdsync_pull_find(key)))
+    r->at = 0;   /* open addressing: the slot stays, outside the window */
 }
 
-/** Start (or restart) @a link's sequence-0 chain for @a account: a
- * fingerprint ask is going out.  Takes the account's own slot, else a free
- * or expired one, else the one asked longest ago -- whose chain ends there:
- * its next "MD +" finds no slot and is dropped, and the account's next
- * pull brings what it lacks.  Only this server's own asks fill the table,
- * so a peer cannot grow it, and it never holds more than
- * MDSYNC_CHAIN0_SLOTS accounts. */
-static void mdsync_chain0_start(struct Client *link, const char *account)
+/** A sequence-0 chain of @a account on @a link left its slot with pages
+ * possibly outstanding (md_chain0_ask(), md_chain0_reap()): say so, and let
+ * the account's next attach ask again. */
+static void mdsync_chain0_dropped(struct Client *link, const char *account,
+                                  int why)
 {
-  struct MdSyncLink *st = mdsync_link_state(link);
-  struct MdSyncChain0 *use = NULL, *spare = NULL, *oldest = NULL;
-  char key[ACCOUNTLEN + 1];
-  unsigned int i;
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "metadata sync with %C: chain for %s dropped with pages "
+            "outstanding (%s)", link, account,
+            why == MD_C0_EVICTED ? "evicted" : "expired");
+  mdsync_forget_pulled(account);
+}
 
-  if (!st)
-    return;
-  mdsync_pull_key(key, account);
-  for (i = 0; i < MDSYNC_CHAIN0_SLOTS; i++) {
-    struct MdSyncChain0 *c = &st->chain0[i];
+/** Drop @a st's sequence-0 chains asked MDSYNC_PULL_INTERVAL or more ago
+ * that may still have had pages coming (an answer never ended).  Run on
+ * every sequence-0 ask, "MD + 0" and "MD . 0" on the link. */
+static void mdsync_chain0_reap(struct Client *link, struct MdSyncLink *st)
+{
+  char account[ACCOUNTLEN + 1];
 
-    if (c->account[0] && !strcmp(c->account, key)) {
-      use = c;   /* the account's own slot: a new chain replaces its old one */
-      break;
-    }
-    if (!c->account[0] || (CurrentTime - c->at) >= MDSYNC_PULL_INTERVAL) {
-      if (!spare)
-        spare = c;
-    } else if (!oldest || c->at < oldest->at) {
-      oldest = c;
-    }
-  }
-  if (!use)
-    use = spare ? spare : oldest;
-  if (use == oldest)
+  while (md_chain0_reap(&st->chain0, CurrentTime, MDSYNC_PULL_INTERVAL,
+                        account, sizeof(account)))
+    mdsync_chain0_dropped(link, account, MD_C0_EXPIRED);
+}
+
+/** Write @a account's fingerprint text into @a buf (MD_FP_BUFSIZE bytes).
+ * A fingerprint this server cannot compute (a walk past
+ * MDSYNC_FP_MAX_VISIT rows, or a store error) has no wire text; it is
+ * written as the empty account's, "0.0000000000000000": the answerer only
+ * compares it with its own, and "send me every page" is the answer wanted
+ * when this server cannot say what it holds. */
+static void mdsync_fp_text(const char *account, char *buf, size_t len)
+{
+  static const char fp_none[] = "0.0000000000000000";
+  struct md_fp fp;
+
+  if (metadata_account_fingerprint(account, &fp) < 0) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "mdsync: store error fingerprinting account %s - asking as "
+              "one holding nothing", account);
+    ircd_strncpy(buf, fp_none, len);
+  } else if (md_fp_format(buf, len, &fp) < 0) {
     log_write(LS_SYSTEM, L_DEBUG, 0,
-              "mdsync: page chain table for %C full - account %s's chain "
-              "gives way to %s's", link, use->account, key);
-  ircd_strncpy(use->account, key, sizeof(use->account));
-  use->last[0] = '\0';
-  use->at = CurrentTime;
+              "mdsync: account %s has over %d rows, no fingerprint - asking "
+              "as one holding nothing", account, MDSYNC_FP_MAX_VISIT);
+    ircd_strncpy(buf, fp_none, len);
+  }
 }
 
 /** Send one pull request to @a link -- the only builder of an "MD ?" line,
  * so every caller asks the same way:
  *  - "MD ? <seq> <scope> <acct>=<fp>[,<acct>=<fp>...]": up to
  *    MD_PULL_MAX_ACCOUNTS (8) accounts, each with this server's fingerprint
- *    of its rows (metadata_account_fingerprint()), computed here as the line
- *    is built;
+ *    of its rows: @a fps[i] when the caller computed it, else computed here
+ *    as the line is built (mdsync_fp_text());
  *  - "MD ? <seq> R <acct>=+<after>" when @a after is set: the next page of
  *    one account (@a n is 1, the scope R whatever @a scope says).
- * A fingerprint this server cannot compute (a walk past
- * MDSYNC_FP_MAX_VISIT rows, or a store error) has no wire text; it is sent
- * as the empty account's, "0.0000000000000000": the answerer only compares
- * it with its own, and "send me every page" is the answer wanted when this
- * server cannot say what it holds.
- * At sequence 0 (an attach pull or a pull-back: untracked) a fingerprint
- * ask starts the account's page chain on @a link (mdsync_chain0_start()).
+ * At sequence 0 (an attach pull or a pull-back: untracked on the wire) each
+ * account of a fingerprint ask goes through md_chain0_ask(): an account
+ * whose chain covering @a scope is already running on @a link is left out
+ * (its pages are already coming), and the line is counted as one request in
+ * the link's chain table.  A sequence-0 continuation is counted by
+ * md_chain0_more(), which hands its key out.
  * A no-op on a link that is not IRCv3-aware, matching every other new MD
  * form's guard (metadata_emit_versioned, mdsync_answer_pull): an older
  * fork peer would otherwise see a wire form it cannot parse.
@@ -1015,13 +1015,15 @@ static void mdsync_chain0_start(struct Client *link, const char *account)
  * @param[in] accounts Account names to ask about.
  * @param[in] n Number of entries in @a accounts (1-MD_PULL_MAX_ACCOUNTS).
  * @param[in] after NULL, or the key to continue after (@a n must be 1).
+ * @param[in] fps NULL, or each account's fingerprint text, already computed.
  */
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
                              char scope, const char * const *accounts, int n,
-                             const char *after)
+                             const char *after, const char * const *fps)
 {
-  static const char fp_none[] = "0.0000000000000000";
   char joined[MD_PULL_MAX_ACCOUNTS * (ACCOUNTLEN + 2 + MD_FP_BUFSIZE)];
+  struct MdSyncLink *st = NULL;
+  unsigned long ask_no = 0;
   size_t len = 0;
   int i;
 
@@ -1036,31 +1038,48 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
     return;
   }
 
+  if (seq == 0) {
+    if (!(st = mdsync_link_state(link)))
+      return;
+    mdsync_chain0_reap(link, st);
+    ask_no = st->chain0.sent + 1;
+  }
+
   if (n > MD_PULL_MAX_ACCOUNTS)
     n = MD_PULL_MAX_ACCOUNTS;
   for (i = 0; i < n; i++) {
-    struct md_fp fp;
     char fptext[MD_FP_BUFSIZE];
-    const char *fpw = fptext;
+    const char *fpw;
     size_t alen = strlen(accounts[i]);
     size_t flen;
 
-    if (metadata_account_fingerprint(accounts[i], &fp) < 0) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "mdsync: store error fingerprinting account %s to ask %C - "
-                "asking as one holding nothing", accounts[i], link);
-      fpw = fp_none;
-    } else if (md_fp_format(fptext, sizeof(fptext), &fp) < 0) {
-      log_write(LS_SYSTEM, L_DEBUG, 0,
-                "mdsync: account %s has over %d rows, no fingerprint - "
-                "asking %C as one holding nothing", accounts[i],
-                MDSYNC_FP_MAX_VISIT, link);
-      fpw = fp_none;
+    if (alen > ACCOUNTLEN)
+      continue;   /* unreachable: callers pass account names */
+    if (st) {
+      char key[ACCOUNTLEN + 1], dropped[ACCOUNTLEN + 1];
+      int why;
+
+      mdsync_pull_key(key, accounts[i]);
+      if (md_chain0_ask(&st->chain0, key, scope, ask_no, CurrentTime,
+                        MDSYNC_PULL_INTERVAL, dropped, sizeof(dropped), &why)
+          == MD_C0_SKIP) {
+        log_write(LS_SYSTEM, L_DEBUG, 0,
+                  "mdsync: a chain of account %s is running on %C - no "
+                  "second ask", key, link);
+        continue;
+      }
+      if (why != MD_C0_KEPT)
+        mdsync_chain0_dropped(link, dropped, why);
+    }
+    if (fps && fps[i])
+      fpw = fps[i];
+    else {
+      mdsync_fp_text(accounts[i], fptext, sizeof(fptext));
+      fpw = fptext;
     }
     flen = strlen(fpw);
-    if (alen > ACCOUNTLEN
-        || len + (i ? 1 : 0) + alen + 1 + flen >= sizeof(joined))
-      continue;   /* unreachable: callers pass account names, at most 8 */
+    if (len + 1 + alen + 1 + flen >= sizeof(joined))
+      continue;   /* unreachable: at most 8 accounts of ACCOUNTLEN bytes */
     if (len)
       joined[len++] = ',';
     memcpy(joined + len, accounts[i], alen);
@@ -1068,14 +1087,14 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
     joined[len++] = '=';
     memcpy(joined + len, fpw, flen);
     len += flen;
-    if (seq == 0)
-      mdsync_chain0_start(link, accounts[i]);
   }
-  joined[len] = '\0';
   if (!len)
     return;
+  joined[len] = '\0';
 
   sendcmdto_one(&me, CMD_METADATA, link, "? %lu %c %s", seq, scope, joined);
+  if (st)
+    st->chain0.sent = ask_no;   /* one line, one answer, one "MD . 0" */
 }
 
 void mdsync_on_attach(struct Client *cptr, const char *account)
@@ -1083,6 +1102,8 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
   char scope;
   struct DLink *lp;
   int sent = 0;
+  char fptext[MD_FP_BUFSIZE];
+  const char *fps[1] = { NULL };
 
   if (!cptr || !account || !account[0])
     return;
@@ -1108,15 +1129,21 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
    * same account could use once a link is actually there to ask.  Two
    * local attaches of one account (e.g. the hub during a split, then
    * again once it heals) must not have the first, link-less one block
-   * the second, useful one within MDSYNC_PULL_INTERVAL. */
+   * the second, useful one within MDSYNC_PULL_INTERVAL.  (A link where a
+   * chain of the account is already running counts as asked.) */
   for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
     struct Client *link = lp->value.cptr;
     const char *one[1];
 
     if (!IsIRCv3Aware(link) || IsBurst(link))
       continue;
+    /* One fingerprint walk per attach, whatever the number of links. */
+    if (!fps[0]) {
+      mdsync_fp_text(account, fptext, sizeof(fptext));
+      fps[0] = fptext;
+    }
     one[0] = account;
-    mdsync_send_pull(link, 0, scope, one, 1, NULL);
+    mdsync_send_pull(link, 0, scope, one, 1, NULL, fps);
     sent = 1;
   }
 
@@ -1224,7 +1251,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
     pa->in_flight = 1;
     st->eob_outstanding_seq = mdsync_eob_seq(st);
     one[0] = pa->account;
-    mdsync_send_pull(link, st->eob_outstanding_seq, 'R', one, 1, pa->last);
+    mdsync_send_pull(link, st->eob_outstanding_seq, 'R', one, 1, pa->last, NULL);
     st->eob_requests_sent++;
     return;
   }
@@ -1265,7 +1292,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
   st->eob_pull_n = (unsigned int)n;
 
   st->eob_outstanding_seq = mdsync_eob_seq(st);
-  mdsync_send_pull(link, st->eob_outstanding_seq, scope, batch, n, NULL);
+  mdsync_send_pull(link, st->eob_outstanding_seq, scope, batch, n, NULL, NULL);
   st->eob_requests_sent++;
   st->eob_queue_next += (unsigned int)n;
 }
@@ -1436,6 +1463,19 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
    * with nothing to ask). */
   st = serv ? serv->mdsync : NULL;
 
+  /* "MD . 0" closes the answer to the oldest sequence-0 request still
+   * open on the link (answers come in the order the requests went). */
+  if (seq == 0) {
+    if (!st)
+      return;
+    mdsync_chain0_reap(link, st);
+    if (md_chain0_ended(&st->chain0) < 0)
+      log_write(LS_SYSTEM, L_DEBUG, 0,
+                "mdsync_on_pull_end: MD . 0 from %C with no sequence-0 "
+                "request open - ignored", link);
+    return;
+  }
+
   if (!st || !st->eob_outstanding_seq || seq != st->eob_outstanding_seq) {
     log_write(LS_SYSTEM, L_DEBUG, 0,
               "mdsync_on_pull_end: stray or stale seq %lu from %C "
@@ -1464,6 +1504,50 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
   mdsync_eob_send_next(link, st);
 }
 
+/** Least time between two logged "MD + 0" lines from one link that match
+ * no pull in progress (the ones between are counted, not logged). */
+#define MDSYNC_NOCHAIN_LOG_INTERVAL 30
+
+/** Log an "MD + 0" from @a link for @a account that no sequence-0 chain
+ * takes: once per link per MDSYNC_NOCHAIN_LOG_INTERVAL at L_INFO, with how
+ * many were not logged since -- a peer cannot flood the log with them. */
+static void mdsync_nochain_notice(struct Client *link, const char *account)
+{
+  struct MdSyncLink *st = mdsync_link_state(link);
+
+  if (st && st->nochain_last
+      && (CurrentTime - st->nochain_last) < MDSYNC_NOCHAIN_LOG_INTERVAL) {
+    st->nochain_quiet++;
+    return;
+  }
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "metadata sync with %C: MD + 0 for account %s matches no pull "
+            "of it in progress - dropped (%u more not logged)",
+            link, account, st ? st->nochain_quiet : 0U);
+  if (st) {
+    st->nochain_last = CurrentTime;
+    st->nochain_quiet = 0;
+  }
+}
+
+/** A chain of @a account on @a link ends without its next page: the key
+ * named does not move past @a last, or (@a empty) the continuation's answer
+ * brought no row and still says more.  No progress, no loop. */
+static void mdsync_chain_stop_notice(struct Client *link, const char *account,
+                                     const char *key, const char *last,
+                                     int empty)
+{
+  if (empty)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "mdsync: %C named key %s for more of account %s after a page "
+              "with no row - not followed", link, key, account);
+  else
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "mdsync: %C named key %s for more of account %s, not past "
+              "the last key asked after (%s) - not followed",
+              link, key, account, last);
+}
+
 void mdsync_on_pull_more(struct Client *link, unsigned long seq,
                          const char *account, const char *key)
 {
@@ -1473,35 +1557,41 @@ void mdsync_on_pull_more(struct Client *link, unsigned long seq,
   if (!link || !account || !account[0] || !key || !key[0])
     return;
   /* Read-only: a link this server never asked has no state, and gets
-   * none from an "MD +" it sends. */
+   * none from an "MD +" it sends (beyond the notice throttle below). */
   st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
   mdsync_pull_key(folded, account);
 
   if (seq == 0) {
-    struct MdSyncChain0 *c = mdsync_chain0_find(link, folded);
+    struct md_chain0 *c = NULL;
     const char *one[1];
+    int rc;
 
-    if (!c) {
+    if (!st) {
+      mdsync_nochain_notice(link, folded);
+      return;
+    }
+    mdsync_chain0_reap(link, st);
+    rc = md_chain0_more(&st->chain0, folded, key, CurrentTime,
+                        MDSYNC_PULL_INTERVAL, metadata_key_cmp, &c);
+    switch (rc) {
+    case MD_C0_FOLLOW:
+      one[0] = c->account;
+      mdsync_send_pull(link, 0, 'R', one, 1, c->last, NULL);
+      return;
+    case MD_C0_IGNORE:
       log_write(LS_SYSTEM, L_DEBUG, 0,
-                "mdsync_on_pull_more: %C sent MD + 0 for account %s, not "
-                "asked of it at sequence 0 lately - dropped", link, folded);
+                "mdsync: %C repeated key %s of account %s in a second "
+                "ask's answer - already followed", link, key, folded);
+      return;
+    case MD_C0_STOP_BACK:
+    case MD_C0_STOP_EMPTY:
+      mdsync_chain_stop_notice(link, folded, key, c->last,
+                               rc == MD_C0_STOP_EMPTY);
+      return;
+    default:
+      mdsync_nochain_notice(link, folded);
       return;
     }
-    /* No progress, no loop: the next page must start past the last key
-     * asked after.  Otherwise the chain ends here. */
-    if (c->last[0] && metadata_key_cmp(key, c->last) <= 0) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "mdsync: %C named key %s for more of account %s, not past "
-                "the last key asked after (%s) - not followed",
-                link, key, folded, c->last);
-      c->account[0] = '\0';
-      return;
-    }
-    ircd_strncpy(c->last, key, sizeof(c->last));
-    c->at = CurrentTime;
-    one[0] = c->account;
-    mdsync_send_pull(link, 0, 'R', one, 1, c->last);
-    return;
   }
 
   {
@@ -1517,10 +1607,12 @@ void mdsync_on_pull_more(struct Client *link, unsigned long seq,
       return;
     }
     if (pa->last[0] && metadata_key_cmp(key, pa->last) <= 0) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "mdsync: %C named key %s for more of account %s, not past "
-                "the last key asked after (%s) - not followed",
-                link, key, folded, pa->last);
+      mdsync_chain_stop_notice(link, folded, key, pa->last, 0);
+      pa->stopped = 1;
+      return;
+    }
+    if (pa->last[0] && pa->rows == 0) {
+      mdsync_chain_stop_notice(link, folded, key, pa->last, 1);
       pa->stopped = 1;
       return;
     }
@@ -1537,9 +1629,13 @@ void mdsync_note_row(struct Client *link, struct Client *sptr,
   char folded[ACCOUNTLEN + 1];
 
   if (!link || sptr != link || !account || !cli_serv(link)
-      || !(st = cli_serv(link)->mdsync) || !st->eob_outstanding_seq)
+      || !(st = cli_serv(link)->mdsync))
+    return;
+  /* Nothing to count unless a request of ours is open on the link. */
+  if (!st->eob_outstanding_seq && st->chain0.ended >= st->chain0.sent)
     return;
   mdsync_pull_key(folded, account);
-  if ((pa = mdsync_eob_in_flight(st, folded)))
+  if (st->eob_outstanding_seq && (pa = mdsync_eob_in_flight(st, folded)))
     pa->rows++;
+  md_chain0_row(&st->chain0, folded);
 }

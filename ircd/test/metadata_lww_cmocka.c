@@ -6,6 +6,7 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <cmocka.h>
 
 #include "../../include/metadata_lww.h"
@@ -1242,6 +1243,233 @@ static void test_fp_parse_rejects(void **state)
   assert_int_equal(md_fp_parse(NULL, &out), -1);
 }
 
+/* ---- sequence-0 page chains ---- */
+
+#define C0TTL 60
+
+/* As the ircd's request builder: number the ask sent + 1, and count it
+ * sent only when the line goes (not on a skip). */
+static int c0ask(struct md_chain0_table *t, const char *acct, char scope,
+                 time_t now, int *why, char *dropped)
+{
+  unsigned long next = t->sent + 1;
+  int rc;
+
+  *why = MD_C0_KEPT;
+  dropped[0] = '\0';
+  rc = md_chain0_ask(t, acct, scope, next, now, C0TTL, dropped, 16, why);
+  if (rc != MD_C0_SKIP)
+    t->sent = next;
+  return rc;
+}
+
+static int c0more(struct md_chain0_table *t, const char *acct,
+                  const char *key, time_t now)
+{
+  struct md_chain0 *sl = NULL;
+
+  return md_chain0_more(t, acct, key, now, C0TTL, strcmp, &sl);
+}
+
+static struct md_chain0_table *c0new(void)
+{
+  struct md_chain0_table *t = calloc(1, sizeof(*t));
+
+  assert_non_null(t);
+  return t;
+}
+
+/* An answer that ends without "MD +" leaves no chain in flight: a full
+ * table of later asks reuses its slot without dropping anything. */
+static void test_chain0_done_without_more_is_free(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16], name[16];
+  int why, i;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a0", 'R', 100, &why, dropped));
+  assert_int_equal(0, md_chain0_ended(t));        /* its answer: no MD + */
+  for (i = 1; i <= MD_CHAIN0_SLOTS; i++) {
+    snprintf(name, sizeof(name), "b%d", i);
+    assert_int_equal(MD_C0_ASK, c0ask(t, name, 'R', 100, &why, dropped));
+    assert_int_equal(MD_C0_KEPT, why);            /* a0's slot, nothing lost */
+  }
+  /* the 129th running chain makes the oldest running one (b1) give way */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "c", 'R', 101, &why, dropped));
+  assert_int_equal(MD_C0_EVICTED, why);
+  assert_string_equal(dropped, "b1");
+  /* an MD + for the evicted chain finds none */
+  assert_int_equal(MD_C0_NOCHAIN, c0more(t, "b1", "k", 101));
+  free(t);
+}
+
+/* "MD +" during an answer keeps the chain in flight past that answer's
+ * close: the continuation is numbered after it. */
+static void test_chain0_more_keeps_it_running(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a", 'R', 100, &why, dropped));
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "a", "k2", 100));
+  assert_int_equal(2, (int)t->sent);              /* the continuation */
+  assert_int_equal(0, md_chain0_ended(t));        /* answer 1 ends */
+  /* still running: a second ask of the account is not sent */
+  assert_int_equal(MD_C0_SKIP, c0ask(t, "a", 'R', 100, &why, dropped));
+  assert_int_equal(0, md_chain0_ended(t));        /* answer 2 ends */
+  /* done: a new ask starts a new chain */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a", 'R', 101, &why, dropped));
+  assert_int_equal(MD_C0_KEPT, why);
+  free(t);
+}
+
+/* A close with nothing outstanding is ignored, and frees nothing. */
+static void test_chain0_stray_close(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(-1, md_chain0_ended(t));
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a", 'R', 100, &why, dropped));
+  assert_int_equal(0, md_chain0_ended(t));
+  assert_int_equal(-1, md_chain0_ended(t));
+  assert_true(t->ended == t->sent);
+  free(t);
+}
+
+/* A request the peer never answers (it sends no "MD .") only delays the
+ * count: the closes mark earlier asks finished, never a chain whose
+ * continuation is still out. */
+static void test_chain0_unanswered_request_fails_safe(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "x", 'R', 100, &why, dropped)); /* 1: never answered */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "y", 'R', 100, &why, dropped)); /* 2 */
+  md_chain0_row(t, "y");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "y", "k1", 100));          /* 3 */
+  assert_int_equal(0, md_chain0_ended(t));   /* y's answer 2 ends; counted as 1 */
+  /* y's continuation (3) is still out: its chain is running */
+  assert_int_equal(MD_C0_SKIP, c0ask(t, "y", 'R', 100, &why, dropped));
+  md_chain0_row(t, "y");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "y", "k2", 100));          /* 4 */
+  free(t);
+}
+
+/* A key that does not move past the last one asked after ends the chain. */
+static void test_chain0_no_progress_stops(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a", 'R', 100, &why, dropped));
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "a", "k2", 100));
+  assert_int_equal(0, md_chain0_ended(t));
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_STOP_BACK, c0more(t, "a", "k2", 100));
+  assert_int_equal(MD_C0_NOCHAIN, c0more(t, "a", "k3", 100));
+  /* and a key before it */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "b", 'R', 100, &why, dropped));
+  md_chain0_row(t, "b");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "b", "k5", 100));
+  md_chain0_row(t, "b");
+  assert_int_equal(MD_C0_STOP_BACK, c0more(t, "b", "k4", 100));
+  free(t);
+}
+
+/* A continuation whose answer brought no row and still says more ends the
+ * chain, however far its key moves. */
+static void test_chain0_empty_continuation_stops(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a", 'R', 100, &why, dropped));
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "a", "a", 100));
+  assert_int_equal(MD_C0_STOP_EMPTY, c0more(t, "a", "aa", 100));
+  /* with a row it is followed */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "b", 'R', 100, &why, dropped));
+  md_chain0_row(t, "b");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "b", "a", 100));
+  md_chain0_row(t, "b");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "b", "aa", 100));
+  free(t);
+}
+
+/* A second ask of a running chain: covered -> not sent; scope A over a
+ * running R chain -> sent, and its page 1 repeating what the chain
+ * followed is ignored, not a stop. */
+static void test_chain0_second_ask(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "a", 'R', 100, &why, dropped));   /* 1 */
+  assert_int_equal(MD_C0_SKIP, c0ask(t, "a", 'R', 100, &why, dropped));
+  assert_int_equal(MD_C0_DUP, c0ask(t, "a", 'A', 100, &why, dropped));   /* 2 */
+  assert_int_equal(MD_C0_SKIP, c0ask(t, "a", 'A', 100, &why, dropped));
+  assert_int_equal(MD_C0_SKIP, c0ask(t, "a", 'R', 100, &why, dropped));
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "a", "k1", 100));             /* 3 */
+  assert_int_equal(0, md_chain0_ended(t));     /* answer 1 */
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_IGNORE, c0more(t, "a", "k1", 100));  /* answer 2's page 1 */
+  assert_int_equal(0, md_chain0_ended(t));     /* answer 2 */
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "a", "k2", 100));             /* 4 */
+  assert_int_equal(0, md_chain0_ended(t));     /* answer 3 */
+  /* the second ask answered: a repeat now stops the chain */
+  md_chain0_row(t, "a");
+  assert_int_equal(MD_C0_STOP_BACK, c0more(t, "a", "k2", 100));
+  free(t);
+}
+
+/* A running chain asked ttl or more ago is reaped (and reported once); a
+ * finished one is not. */
+static void test_chain0_reap_expired(void **state)
+{
+  struct md_chain0_table *t = c0new();
+  char dropped[16], acct[16];
+  int why;
+  (void)state;
+
+  assert_int_equal(MD_C0_ASK, c0ask(t, "run", 'R', 100, &why, dropped));
+  assert_int_equal(MD_C0_ASK, c0ask(t, "fin", 'R', 100, &why, dropped));
+  /* run's answer ends with MD +, its continuation never answered */
+  md_chain0_row(t, "run");
+  assert_int_equal(MD_C0_FOLLOW, c0more(t, "run", "k", 100));
+  assert_int_equal(0, md_chain0_ended(t));   /* run's answer 1 */
+  assert_int_equal(0, md_chain0_ended(t));   /* fin's answer: done */
+  assert_int_equal(0, md_chain0_reap(t, 100 + C0TTL - 1, C0TTL, acct, sizeof(acct)));
+  assert_int_equal(1, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct)));
+  assert_string_equal(acct, "run");
+  assert_int_equal(0, md_chain0_reap(t, 100 + C0TTL, C0TTL, acct, sizeof(acct)));
+  assert_int_equal(MD_C0_NOCHAIN, c0more(t, "run", "l", 100 + C0TTL));
+  /* an expired running chain taken by a new ask is reported too */
+  assert_int_equal(MD_C0_ASK, c0ask(t, "e", 'R', 200, &why, dropped));
+  assert_int_equal(MD_C0_ASK, c0ask(t, "e", 'R', 200 + C0TTL, &why, dropped));
+  assert_int_equal(MD_C0_EXPIRED, why);
+  assert_string_equal(dropped, "e");
+  free(t);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1303,6 +1531,14 @@ int main(void)
     cmocka_unit_test(test_fp_unknown_never_equal),
     cmocka_unit_test(test_fp_parse_roundtrip),
     cmocka_unit_test(test_fp_parse_rejects),
+    cmocka_unit_test(test_chain0_done_without_more_is_free),
+    cmocka_unit_test(test_chain0_more_keeps_it_running),
+    cmocka_unit_test(test_chain0_stray_close),
+    cmocka_unit_test(test_chain0_unanswered_request_fails_safe),
+    cmocka_unit_test(test_chain0_no_progress_stops),
+    cmocka_unit_test(test_chain0_empty_continuation_stops),
+    cmocka_unit_test(test_chain0_second_ask),
+    cmocka_unit_test(test_chain0_reap_expired),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

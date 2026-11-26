@@ -941,3 +941,210 @@ int md_fp_parse(const char *text, struct md_fp *out)
   out->unknown = 0;
   return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Sequence-0 page chains                                              */
+/* ------------------------------------------------------------------ */
+
+/** Whether @a c holds a chain with an answer possibly underway, asked
+ * less than @a ttl ago. */
+static int md_chain0_running(const struct md_chain0 *c, time_t now, time_t ttl)
+{
+  return c->account[0] && c->live && (now - c->at) < ttl;
+}
+
+static void md_chain0_copy_name(char *dst, size_t dlen, const char *src)
+{
+  size_t n;
+
+  if (!dst || !dlen)
+    return;
+  n = strlen(src);
+  if (n >= dlen)
+    n = dlen - 1;
+  memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+int md_chain0_ask(struct md_chain0_table *t, const char *account,
+                  char scope, unsigned long ask_no, time_t now,
+                  time_t ttl, char *dropped, size_t dlen, int *why)
+{
+  struct md_chain0 *own = NULL, *spare = NULL, *expired = NULL, *oldest = NULL;
+  struct md_chain0 *use;
+  size_t alen;
+  int i;
+
+  if (why)
+    *why = MD_C0_KEPT;
+  if (dropped && dlen)
+    dropped[0] = '\0';
+  if (!t || !account || !account[0])
+    return MD_C0_ASK;
+  alen = strlen(account);
+  if (alen > MD_CHAIN0_ACCOUNT_MAX)
+    alen = MD_CHAIN0_ACCOUNT_MAX;
+
+  for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
+    struct md_chain0 *c = &t->slot[i];
+
+    if (c->account[0] && strlen(c->account) == alen
+        && !memcmp(c->account, account, alen)) {
+      own = c;
+      break;
+    }
+    if (!c->account[0] || !c->live) {
+      if (!spare)
+        spare = c;
+    } else if (!md_chain0_running(c, now, ttl)) {
+      if (!expired)
+        expired = c;
+    } else if (!oldest || c->ask_no < oldest->ask_no) {
+      oldest = c;
+    }
+  }
+
+  if (own && md_chain0_running(own, now, ttl)) {
+    if (own->scope == 'A' || scope == 'R')
+      return MD_C0_SKIP;
+    /* Scope A over a running R chain: the ask goes (it brings the read
+     * markers), the chain keeps its place and knows a second answer is
+     * coming. */
+    own->scope = 'A';
+    own->dup_ask_no = ask_no;
+    own->at = now;
+    return MD_C0_DUP;
+  }
+
+  if (own)
+    use = own;
+  else if (spare)
+    use = spare;
+  else if (expired)
+    use = expired;
+  else
+    use = oldest;
+
+  if (use->account[0] && use->live) {
+    /* A chain that may still have pages coming leaves its slot. */
+    if (why)
+      *why = md_chain0_running(use, now, ttl) ? MD_C0_EVICTED : MD_C0_EXPIRED;
+    md_chain0_copy_name(dropped, dlen, use->account);
+  }
+
+  memset(use, 0, sizeof(*use));
+  memcpy(use->account, account, alen);
+  use->account[alen] = '\0';
+  use->at = now;
+  use->ask_no = ask_no;
+  use->scope = scope == 'A' ? 'A' : 'R';
+  use->live = 1;
+  return MD_C0_ASK;
+}
+
+/** @a account's slot asked less than @a ttl ago, running or finished. */
+static struct md_chain0 *md_chain0_find(struct md_chain0_table *t,
+                                        const char *account, time_t now,
+                                        time_t ttl)
+{
+  int i;
+
+  for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
+    struct md_chain0 *c = &t->slot[i];
+
+    if (c->account[0] && !strcmp(c->account, account)
+        && (now - c->at) < ttl)
+      return c;
+  }
+  return NULL;
+}
+
+int md_chain0_more(struct md_chain0_table *t, const char *account,
+                   const char *key, time_t now, time_t ttl,
+                   int (*cmp)(const char *, const char *),
+                   struct md_chain0 **slotp)
+{
+  struct md_chain0 *c;
+
+  if (slotp)
+    *slotp = NULL;
+  if (!t || !account || !key || !cmp
+      || !(c = md_chain0_find(t, account, now, ttl)))
+    return MD_C0_NOCHAIN;
+  if (slotp)
+    *slotp = c;
+
+  if (c->last[0] && cmp(key, c->last) <= 0) {
+    /* A second ask's first page names a key the chain already passed:
+     * nothing new, and no reason to end the chain. */
+    if (c->dup_ask_no > t->ended)
+      return MD_C0_IGNORE;
+    c->account[0] = '\0';   /* freed; last stays readable for the log */
+    c->live = 0;
+    return MD_C0_STOP_BACK;
+  }
+  if (c->last[0] && c->rows == 0) {
+    c->account[0] = '\0';
+    c->live = 0;
+    return MD_C0_STOP_EMPTY;
+  }
+
+  md_chain0_copy_name(c->last, sizeof(c->last), key);
+  c->at = now;
+  c->ask_no = ++t->sent;
+  c->rows = 0;
+  c->live = 1;
+  return MD_C0_FOLLOW;
+}
+
+int md_chain0_ended(struct md_chain0_table *t)
+{
+  int i;
+
+  if (!t || t->ended >= t->sent)
+    return -1;
+  t->ended++;
+  for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
+    struct md_chain0 *c = &t->slot[i];
+
+    if (c->account[0] && c->live && c->ask_no <= t->ended
+        && c->dup_ask_no <= t->ended)
+      c->live = 0;
+  }
+  return 0;
+}
+
+void md_chain0_row(struct md_chain0_table *t, const char *account)
+{
+  int i;
+
+  if (!t || !account || t->ended >= t->sent)
+    return;   /* no answer underway */
+  for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
+    struct md_chain0 *c = &t->slot[i];
+
+    if (c->account[0] && c->live && !strcmp(c->account, account)) {
+      c->rows++;
+      return;
+    }
+  }
+}
+
+int md_chain0_reap(struct md_chain0_table *t, time_t now, time_t ttl,
+                   char *account, size_t alen)
+{
+  int i;
+
+  if (!t)
+    return 0;
+  for (i = 0; i < MD_CHAIN0_SLOTS; i++) {
+    struct md_chain0 *c = &t->slot[i];
+
+    if (c->account[0] && c->live && !md_chain0_running(c, now, ttl)) {
+      md_chain0_copy_name(account, alen, c->account);
+      memset(c, 0, sizeof(*c));
+      return 1;
+    }
+  }
+  return 0;
+}

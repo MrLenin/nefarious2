@@ -38,6 +38,10 @@
 #include <stddef.h>
 #define INCLUDED_stddef_h
 #endif
+#ifndef INCLUDED_time_h
+#include <time.h>
+#define INCLUDED_time_h
+#endif
 
 /** A hybrid-logical-clock stamp: millisecond wall time, a logical tick
  * that breaks ties within the same millisecond, and the originating
@@ -465,5 +469,105 @@ extern int md_pull_more_parse(int parc, char *parv[], unsigned long *seq,
 /** Table size for @a accounts attached accounts: the next power of two at
  * or above twice the count, at least 64. */
 extern unsigned int md_eob_table_size(unsigned int accounts);
+
+/* ------------------------------------------------------------------ */
+/* Sequence-0 page chains (the asker's side of an untracked pull)      */
+/* ------------------------------------------------------------------ */
+
+/** Slots in one link's table of sequence-0 page chains. */
+#define MD_CHAIN0_SLOTS 128
+/** Longest account name a chain holds (the pull parser's limit). */
+#define MD_CHAIN0_ACCOUNT_MAX 15
+
+/** One account's chain of pages asked of one link at sequence 0 (an attach
+ * pull or a pull-back: no request tracking on the wire).  Answers on a link
+ * arrive in the order the requests went, each closed by "MD . 0", so the
+ * table numbers its requests (@a ask_no) and counts the closes
+ * (md_chain0_table::ended): a chain whose every ask is at or below the count
+ * has had all its answers, and holds no page in flight. */
+struct md_chain0 {
+  char account[MD_CHAIN0_ACCOUNT_MAX + 1]; /**< folded; "" = a free slot */
+  char last[MD_WIRE_KEY_MAX + 1]; /**< the last key asked after; "" = only
+                                    *   the fingerprint ask so far */
+  time_t at;                  /**< when last asked */
+  unsigned long ask_no;       /**< number of the chain's latest ask */
+  unsigned long dup_ask_no;   /**< a second ask (scope A over a running R
+                                *   chain) that is not the chain's; 0 none */
+  unsigned int rows;          /**< rows counted since the latest ask */
+  char scope;                 /**< 'A' or 'R': what the asks cover */
+  unsigned char live;         /**< 1 while an answer may still be underway */
+};
+
+/** One link's sequence-0 chains and its request counts. */
+struct md_chain0_table {
+  struct md_chain0 slot[MD_CHAIN0_SLOTS];
+  unsigned long sent;    /**< sequence-0 requests sent on the link */
+  unsigned long ended;   /**< "MD . 0" taken from it (never above @a sent) */
+};
+
+/** md_chain0_ask() results. */
+enum {
+  MD_C0_ASK,    /**< send the ask: a chain starts in a slot */
+  MD_C0_SKIP,   /**< a chain of the account covering @a scope runs: no ask */
+  MD_C0_DUP     /**< send the ask (scope A over a running R chain); the
+                  *   running chain keeps its place */
+};
+
+/** Why a chain left its slot (md_chain0_ask(), md_chain0_reap()). */
+enum {
+  MD_C0_KEPT = 0,
+  MD_C0_EXPIRED,   /**< asked @a ttl or more ago, an answer still underway */
+  MD_C0_EVICTED    /**< the oldest running chain, the table full */
+};
+
+/** A sequence-0 fingerprint ask numbered @a ask_no (md_chain0_table::sent
+ * + 1; the caller sets sent once the line goes) is about to go for folded
+ * @a account at @a scope.  A running chain of the account (live, asked
+ * less than @a ttl ago) that covers @a scope ('A' covers both) means no
+ * ask: MD_C0_SKIP.  One at scope R asked again at A: MD_C0_DUP, the slot
+ * marks the second ask and covers A.  Otherwise the chain starts in the
+ * account's own slot, else a free or finished one, else an expired one,
+ * else the oldest running one.  When a running chain leaves its slot for
+ * it, its account is copied to @a dropped and @a *why says how.
+ * @return MD_C0_ASK, MD_C0_SKIP or MD_C0_DUP. */
+extern int md_chain0_ask(struct md_chain0_table *t, const char *account,
+                         char scope, unsigned long ask_no, time_t now,
+                         time_t ttl, char *dropped, size_t dlen, int *why);
+
+/** md_chain0_more() results. */
+enum {
+  MD_C0_FOLLOW,      /**< ask for the page after @a key now (the slot's
+                       *   last, ask_no = ++sent) */
+  MD_C0_NOCHAIN,     /**< no chain of the account asked within @a ttl */
+  MD_C0_STOP_BACK,   /**< the key is not past the last asked after: the
+                       *   chain ends */
+  MD_C0_STOP_EMPTY,  /**< a continuation's answer brought no row and still
+                       *   says more: the chain ends */
+  MD_C0_IGNORE       /**< a second ask's page 1 repeating what the chain
+                       *   already followed: nothing to do */
+};
+
+/** "MD + 0 <account> <key>" arrived.  @a cmp orders keys as the store does.
+ * On MD_C0_FOLLOW the slot (returned in @a *slotp) holds the key as its
+ * last, a new ask number, and is live; the caller sends the continuation.
+ * On a stop the slot is freed (its @a last still readable until reused). */
+extern int md_chain0_more(struct md_chain0_table *t, const char *account,
+                          const char *key, time_t now, time_t ttl,
+                          int (*cmp)(const char *, const char *),
+                          struct md_chain0 **slotp);
+
+/** "MD . 0" arrived: one more answer has ended.  Every chain whose asks are
+ * all answered stops holding a page in flight (its slot can be reused; an
+ * "MD +" for it is still followed until then).
+ * @return 0, or -1 for a close with no request outstanding (ignored). */
+extern int md_chain0_ended(struct md_chain0_table *t);
+
+/** Count a row of folded @a account toward its running chain's answer. */
+extern void md_chain0_row(struct md_chain0_table *t, const char *account);
+
+/** Free one running chain asked @a ttl or more ago, copying its account.
+ * @return 1 if one was freed, 0 if none is left. */
+extern int md_chain0_reap(struct md_chain0_table *t, time_t now, time_t ttl,
+                          char *account, size_t alen);
 
 #endif /* INCLUDED_metadata_lww_h */

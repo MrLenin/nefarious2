@@ -37,9 +37,6 @@ struct MdSyncEobEntry {
 /** Size of a link's pull-back ring (MdSyncLink.pullback). */
 #define MDSYNC_PULLBACK_RING 64
 
-/** Slots in a link's table of sequence-0 page chains (MdSyncLink.chain0). */
-#define MDSYNC_CHAIN0_SLOTS 128
-
 /** Task B5: one account of the end-of-burst sweep's current batch, as its
  * pages are followed.  The batch's fingerprint ask puts every account of it
  * in flight; an "MD +" for one records the key to ask after (@a next), and
@@ -56,17 +53,6 @@ struct MdSyncPullAcct {
   unsigned char stopped;            /**< a continuation that did not move
                                       *   past @a last was refused: no further
                                       *   ask for it in this sweep */
-};
-
-/** Task B5: one account asked at sequence 0 (an attach pull, a pull-back):
- * the request is not tracked, so "MD + 0 <acct> <key>" is followed only for
- * an account asked here within MDSYNC_PULL_INTERVAL, and only past the last
- * key asked after.  "" account = a free slot. */
-struct MdSyncChain0 {
-  char account[ACCOUNTLEN + 1];     /**< folded (mdsync_pull_key()) */
-  char last[MD_WIRE_KEY_MAX + 1];   /**< the last key asked after; "" = only
-                                      *   the fingerprint ask so far */
-  time_t at;                        /**< when last asked */
 };
 
 struct MdSyncLink {
@@ -116,9 +102,15 @@ struct MdSyncLink {
   unsigned int eob_rows;           /**< rows received for the sweep's asks */
   unsigned int eob_pages;          /**< answers that carried a row */
 
-  /** Task B5: sequence-0 page chains (mdsync_on_pull_more()); a full table
-   * gives up its oldest chain. */
-  struct MdSyncChain0 chain0[MDSYNC_CHAIN0_SLOTS];
+  /** Task B5: sequence-0 page chains (attach pulls and pull-backs, which
+   * the wire does not track): which accounts have pages in flight, the
+   * last key asked after for each, and the link's count of sequence-0
+   * requests sent and answers ended (md_chain0_*() in metadata_lww.c).  A
+   * chain holds its slot only while an answer of it may be underway. */
+  struct md_chain0_table chain0;
+  time_t nochain_last;          /**< CurrentTime of the last logged "MD + 0"
+                                  *   that found no chain (0 = none yet) */
+  unsigned int nochain_quiet;   /**< such lines not logged since then */
 
   /** Review b4: the accounts this server pulled back from this link after
    * answering its pull of an account we hold a CLEAR floor for, with when
@@ -395,16 +387,22 @@ extern void mdsync_link_eob(struct Client *link);
 extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
 
 /** Handle "MD + <seq> <account> <key>" from @a link (a direct server link;
- * the caller checks): more of @a account's rows follow @a key.  At
- * sequence 0 (an attach pull or a pull-back, untracked) the next page is
- * asked for at once ("MD ? 0 R <account>=+<key>"), for an account this
- * server asked @a link about within MDSYNC_PULL_INTERVAL.  At the sequence
- * of @a link's end-of-burst request in flight, for an account of that
- * request, the key is recorded and asked for once the answer ends
- * (mdsync_on_pull_end()).  A key that does not sort after the last key
- * asked after for the account (metadata_key_cmp()) is not followed and
- * ends that account's chain, logged at L_WARNING; anything else that
- * matches no ask is dropped, logged at L_DEBUG.
+ * the caller checks): more of @a account's rows follow @a key.
+ * At sequence 0 (an attach pull or a pull-back, untracked on the wire) the
+ * link's chain table decides (md_chain0_more()): the next page is asked for
+ * at once ("MD ? 0 R <account>=+<key>") for an account with a chain asked
+ * within MDSYNC_PULL_INTERVAL; a chain is held only while an answer of it
+ * may be underway ("MD . 0" ends them in order, md_chain0_ended()), and a
+ * running one dropped (evicted from a full table, or expired) is logged at
+ * L_INFO and its attach-pull window cleared so its next attach asks again.
+ * An "MD + 0" no chain takes is logged at L_INFO, at most once per link per
+ * 30 s with a count of the rest.
+ * At the sequence of @a link's end-of-burst request in flight, for an
+ * account of that request, the key is recorded and asked for once the
+ * answer ends (mdsync_on_pull_end()).
+ * Either way a chain ends, logged at L_WARNING, when the key does not sort
+ * after the last key asked after for the account (metadata_key_cmp()), or
+ * when a continuation's answer brought no row and still says more.
  * @param[in] link The link the line arrived on.
  * @param[in] seq The answer's sequence number.
  * @param[in] account The account, as the answer spells it.
