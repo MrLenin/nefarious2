@@ -2788,6 +2788,218 @@ static void a_login_beside_a_session_asking_for_its_nick_gets_433(void **state)
   assert_int_equal(nlines, 0);               /* nobody else heard a thing */
 }
 
+/* ------------------------------------------------------------------ */
+/* MODE +b / -b of a connection BOUNCER_REQUIRE_TLS kept out           */
+/* ------------------------------------------------------------------ */
+
+/* The rule's question (bounce_tls_beside_session(); the real one is run
+ * in swap_kick_cmocka) by its two parts, the test's to set -- the
+ * connection is kept out of every session, and its account has a
+ * session --, the answer of a refused hold change (the real one
+ * sends FAIL <command> TLS_REQUIRED <context>), and what a +b reaches
+ * when the rule lets it by -- the hold-on plan, here one that refuses for
+ * room, so the letter ends there: only for the cases below (mode_rule);
+ * any other case that reaches one fails. */
+static int mode_rule, mode_kept_out, mode_acct_session, mode_fails, mode_plans;
+static enum bounce_hold_on_plan mode_fail_plan;
+static char mode_fail_nick[NICKLEN + 1];
+static struct Client *mode_fail_to;
+int bounce_tls_beside_session(struct Client *cptr)
+{
+  if (!mode_rule)
+    fail_msg("bounce_tls_beside_session called");
+  return mode_kept_out && mode_acct_session;
+}
+void bounce_hold_on_fail(struct Client *to, const char *command,
+                         enum bounce_hold_on_plan plan, const char *context)
+{
+  if (!mode_rule)
+    fail_msg("bounce_hold_on_fail called");
+  assert_string_equal(command, "MODE");
+  mode_fails++;
+  mode_fail_plan = plan;
+  mode_fail_to = to;
+  ircd_strncpy(mode_fail_nick, context, sizeof(mode_fail_nick));
+}
+enum bounce_hold_on_plan bounce_hold_on_plan_for(struct Client *cptr)
+{
+  if (!mode_rule)
+    fail_msg("bounce_hold_on_plan_for called");
+  mode_plans++;
+  return BOUNCE_HOLD_REFUSE_FULL;
+}
+int bounce_hold_on_refused(enum bounce_hold_on_plan plan)
+{
+  if (!mode_rule)
+    fail_msg("bounce_hold_on_refused called");
+  return plan == BOUNCE_HOLD_REFUSE_FULL;
+}
+enum bounce_hold_tail bounce_hold_tail_step(enum bounce_hold_tail now, int on,
+                                            int acts, int refused)
+{
+  if (!mode_rule)
+    fail_msg("bounce_hold_tail_step called");
+  /* a refused +b, or the -b of a connection in no session: nothing pends */
+  assert_true(on ? refused : !acts);
+  return on ? now : BOUNCE_HOLD_TAIL_NONE;
+}
+/* What a -b that is taken reaches: the session it would end (none: a
+ * connection in no session) and the account's stored hold preference,
+ * written once the letters are read. */
+static int mode_rows;
+static char mode_row_account[ACCOUNTLEN + 1], mode_row_key[64], mode_row_value[8];
+struct BouncerSession *bounce_get_session(struct Client *cptr)
+{
+  if (!mode_rule)
+    fail_msg("bounce_get_session called");
+  return NULL;
+}
+void metadata_client_memory_set(struct Client *cptr, const char *key,
+                                const char *value, int vis)
+{
+  if (!mode_rule)
+    fail_msg("metadata_client_memory_set called");
+}
+int metadata_account_write(struct Client *src, const char *account,
+                           const char *key, const char *value, int vis)
+{
+  if (!mode_rule)
+    fail_msg("metadata_account_write called");
+  mode_rows++;
+  ircd_strncpy(mode_row_account, account, sizeof(mode_row_account));
+  ircd_strncpy(mode_row_key, key, sizeof(mode_row_key));
+  ircd_strncpy(mode_row_value, value ? value : "", sizeof(mode_row_value));
+  return 0;
+}
+/* Every MODE line ends by mirroring the user's modes onto its session's
+ * other connections: for these cases, a connection in no session. */
+void bounce_sync_session_umodes(struct Client *cptr, const struct Flags *old,
+                                struct Client *skip)
+{
+  if (!mode_rule)
+    fail_msg("bounce_sync_session_umodes called");
+}
+/* The real one: the suite wraps set_user_mode for the channel handlers. */
+int __real_set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
+                         char *parv[], int allow_modes);
+
+/** @a f types MODE <nick> <modes>, through the real set_user_mode(). */
+static void user_mode(struct fake_client *f, const char *nick,
+                      const char *modes)
+{
+  char n[NICKLEN + 1], m[16];
+  char *parv[] = { cli_name(&f->cli), n, m, NULL };
+
+  ircd_strncpy(n, nick, sizeof(n));
+  ircd_strncpy(m, modes, sizeof(m));
+  mode_rule = 1;
+  mode_fails = mode_plans = mode_rows = 0;
+  mode_row_account[0] = mode_row_key[0] = mode_row_value[0] = '\0';
+  mode_fail_plan = BOUNCE_HOLD_NOOP;
+  mode_fail_to = NULL;
+  mode_fail_nick[0] = '\0';
+  __real_set_user_mode(&f->cli, &f->cli, 3, parv, ALLOWMODES_ANY);
+  mode_rule = 0;
+}
+
+/** A plaintext login BOUNCER_REQUIRE_TLS keeps out of its account's
+ * session has no bouncer commands.  Its own MODE -b and +b change
+ * nothing: the +b the account's stored modes gave it stays, none is set,
+ * the hold-on plan is not read, no preference is written and nothing
+ * goes to a server or to the connection but the one answer: the hold-on
+ * refusal's, TLS_REQUIRED, naming the nick -- once for a line, however
+ * many b letters it has. */
+static void the_hold_mode_of_a_connection_kept_out_changes_nothing(void **state)
+{
+  user_init(&actor, &me, "dave", "AAB");
+  SetAccount(&actor.cli);
+  strcpy(actor.user.account, "dave");
+  mode_kept_out = mode_acct_session = 1;
+
+  SetBncHoldPref(&actor.cli);               /* from the account's modes */
+  user_mode(&actor, "dave", "-b");
+  assert_true(IsBncHoldPref(&actor.cli));
+  assert_int_equal(mode_fails, 1);
+  assert_int_equal(mode_fail_plan, BOUNCE_HOLD_REFUSE_TLS);
+  assert_ptr_equal(mode_fail_to, &actor.cli);
+  assert_string_equal(mode_fail_nick, "dave");
+  assert_int_equal(mode_plans, 0);
+  assert_int_equal(mode_rows, 0);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nreplies, 0);
+
+  ClearBncHoldPref(&actor.cli);
+  user_mode(&actor, "dave", "+b");
+  assert_false(IsBncHoldPref(&actor.cli));
+  assert_int_equal(mode_fails, 1);
+  assert_int_equal(mode_fail_plan, BOUNCE_HOLD_REFUSE_TLS);
+  assert_int_equal(mode_plans, 0);
+  assert_int_equal(nlines, 0);
+
+  user_mode(&actor, "dave", "+b-b+b");      /* one answer for the line */
+  assert_false(IsBncHoldPref(&actor.cli));
+  assert_int_equal(mode_fails, 1);
+  assert_int_equal(mode_plans, 0);
+  assert_int_equal(nlines, 0);
+  mode_kept_out = mode_acct_session = 0;
+}
+
+/** The rule keeps a plaintext login from its account's session, so it is
+ * not for one whose account has none: kept out of every session all the
+ * same, its hold letters are any connection's.  Its -b clears the +b the
+ * account's stored modes gave it and writes the account's hold preference
+ * off, with no TLS answer (refused, that +b could not be cleared from the
+ * connection at all).  Its +b goes to the hold-on plan -- here the plan
+ * refuses for room, and that is the answer it gets; the real plan refuses
+ * it for TLS (BOUNCE_HOLD_REFUSE_TLS, bouncer_wire_cmocka), as before
+ * this rule. */
+static void the_hold_mode_of_a_connection_kept_out_with_no_session_is_its_own(void **state)
+{
+  user_init(&actor, &me, "dave", "AAB");
+  SetAccount(&actor.cli);
+  strcpy(actor.user.account, "dave");
+  mode_kept_out = 1;
+  mode_acct_session = 0;
+
+  SetBncHoldPref(&actor.cli);               /* from the account's modes */
+  user_mode(&actor, "dave", "-b");
+  assert_false(IsBncHoldPref(&actor.cli));
+  assert_int_equal(mode_fails, 0);
+  assert_int_equal(mode_rows, 1);
+  assert_string_equal(mode_row_account, "dave");
+  assert_string_equal(mode_row_key, "draft/persistence/hold");
+  assert_string_equal(mode_row_value, "0");
+
+  nlines = 0;
+  user_mode(&actor, "dave", "+b");
+  assert_int_equal(mode_plans, 1);
+  assert_int_equal(mode_fails, 1);
+  assert_int_equal(mode_fail_plan, BOUNCE_HOLD_REFUSE_FULL);
+  assert_false(IsBncHoldPref(&actor.cli));
+  assert_int_equal(mode_rows, 0);
+  assert_int_equal(nlines, 0);
+  mode_kept_out = 0;
+}
+
+/** The rule is for that connection alone.  A connection the predicate
+ * says no for (a member of a session, plaintext or not; any connection
+ * with the setting off) has its +b read by the hold-on plan as before:
+ * here the plan refuses for room, and that is the answer it gets. */
+static void the_hold_mode_of_any_other_connection_goes_to_the_plan(void **state)
+{
+  user_init(&actor, &me, "dave", "AAB");
+  SetAccount(&actor.cli);
+  strcpy(actor.user.account, "dave");
+  mode_kept_out = 0;
+
+  user_mode(&actor, "dave", "+b");
+  assert_int_equal(mode_plans, 1);
+  assert_int_equal(mode_fails, 1);
+  assert_int_equal(mode_fail_plan, BOUNCE_HOLD_REFUSE_FULL);
+  assert_false(IsBncHoldPref(&actor.cli));
+  assert_int_equal(nlines, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2855,6 +3067,9 @@ int main(void)
     cmocka_unit_test_setup(clearmode_z_says_the_letter_it_took, setup),
     cmocka_unit_test_setup(clearmode_of_other_modes_returns_nobody, setup),
     cmocka_unit_test_setup(a_login_beside_a_session_asking_for_its_nick_gets_433, setup),
+    cmocka_unit_test_setup(the_hold_mode_of_a_connection_kept_out_changes_nothing, setup),
+    cmocka_unit_test_setup(the_hold_mode_of_a_connection_kept_out_with_no_session_is_its_own, setup),
+    cmocka_unit_test_setup(the_hold_mode_of_any_other_connection_goes_to_the_plan, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

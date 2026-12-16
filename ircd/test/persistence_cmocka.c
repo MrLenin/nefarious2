@@ -60,20 +60,57 @@ int feature_bool(enum Feature feat)
   return feat == FEAT_PERSISTENCE_DRAFT_EXTRAS ? draft_extras : 0;
 }
 
+/* Is the caller a plaintext login that BOUNCER_REQUIRE_TLS keeps out of
+ * a session its account has?  The one thing the command's TLS rule asks
+ * of a registered client (bounce_tls_beside_session(); the real one is
+ * run in swap_kick_cmocka).  Its two parts are the test's to set: the
+ * connection is kept out of every session (bounce_tls_kept_out(): never a
+ * member of a session, a TLS connection, a client with no account or one
+ * not registered yet), and its account has a session.  Counted. */
+static int kept_out, acct_session, gate_asked;
+int bounce_tls_beside_session(struct Client *cptr)
+{
+  (void)cptr;
+  gate_asked++;
+  return kept_out && acct_session;
+}
+/* What the rule asks of a client that is not registered yet, which the
+ * predicate above never answers for: the setting and the connection's
+ * TLS, the bouncer, and whether the account its SASL proved has a
+ * session (asked by that name). */
+static int require_tls, bouncer_on;
+static char sessions_asked_of[ACCOUNTLEN + 1];
+int bounce_tls_refused(struct Client *cptr)
+{
+  return require_tls && !IsSSL(cptr);
+}
+int bounce_enabled_for(struct Client *cptr)
+{
+  (void)cptr;
+  return bouncer_on;
+}
+int bounce_has_sessions(const char *account)
+{
+  snprintf(sessions_asked_of, sizeof(sessions_asked_of), "%s", account);
+  return acct_session;
+}
+
 /* What the client was sent: the last FAIL's code and description, and the
  * last other line. */
 static char fail_code[64];
 static char fail_desc[128];
+static char fail_context[64];
 static char last_line[512];
 static int n_fail, n_lines;
 
 void send_fail(struct Client *to, const char *command, const char *code,
                const char *context, const char *description)
 {
-  (void)to; (void)command; (void)context;
+  (void)to; (void)command;
   n_fail++;
   snprintf(fail_code, sizeof(fail_code), "%s", code);
   snprintf(fail_desc, sizeof(fail_desc), "%s", description);
+  snprintf(fail_context, sizeof(fail_context), "%s", context ? context : "");
 }
 
 void send_fail_ctx(struct Client *to, const char *command, const char *code,
@@ -122,9 +159,21 @@ enum bounce_hold_on_plan bounce_hold_on_plan_for(struct Client *cptr)
 { (void)cptr; return (enum bounce_hold_on_plan)0; }
 int bounce_hold_on_refused(enum bounce_hold_on_plan plan)
 { (void)plan; return 0; }
+/* A refused hold-on's answer (for PERSISTENCE a WARN, by the real one's
+ * rule): counted, with its plan and context. */
+static int n_hold_fail;
+static enum bounce_hold_on_plan hold_fail_plan;
+static char hold_fail_context[32];
 void bounce_hold_on_fail(struct Client *to, const char *command,
                          enum bounce_hold_on_plan plan, const char *context)
-{ (void)to; (void)command; (void)plan; (void)context; }
+{
+  (void)to;
+  assert_string_equal(command, "PERSISTENCE");
+  n_hold_fail++;
+  hold_fail_plan = plan;
+  snprintf(hold_fail_context, sizeof(hold_fail_context), "%s",
+           context ? context : "");
+}
 enum bounce_hold_on_done bounce_hold_on(struct Client *cptr, int tell_status,
                                         struct BouncerSession **out)
 { (void)cptr; (void)tell_status; (void)out; return BOUNCE_HOLD_ON_NOTHING; }
@@ -205,6 +254,12 @@ static int setup(void **state)
   cli_status(&cli) = STAT_USER;
   cli_user(&cli) = &usr;
   draft_extras = 0;
+  kept_out = acct_session = gate_asked = 0;
+  require_tls = bouncer_on = 0;
+  sessions_asked_of[0] = '\0';
+  n_hold_fail = 0;
+  hold_fail_plan = (enum bounce_hold_on_plan)0;
+  hold_fail_context[0] = fail_context[0] = '\0';
   n_fail = n_lines = 0;
   fail_code[0] = fail_desc[0] = last_line[0] = '\0';
   written_key[0] = written_value[0] = '\0';
@@ -370,6 +425,201 @@ static void test_unknown_subcommand_fails(void **state)
   assert_string_equal(fail_desc, "Unknown PERSISTENCE subcommand");
 }
 
+/* BOUNCER_REQUIRE_TLS: a plaintext login the setting keeps out of its
+ * account's session has no bouncer commands.  Every PERSISTENCE
+ * subcommand this server has, but SET, is refused with FAIL TLS_REQUIRED
+ * naming the subcommand, before anything of the account is read or
+ * written: no line, no stored setting.  A subcommand it does not have is
+ * answered as it always was. */
+static void test_kept_out_is_refused_every_subcommand(void **state)
+{
+  static const char *subs[] = { "STATUS", "GET", "PROFILE", "ATTACH",
+                                "REPLAY", "DETACH", "LIST", "status" };
+  static const char *named[] = { "STATUS", "STATUS", "PROFILE", "ATTACH",
+                                 "REPLAY", "DETACH", "LIST", "STATUS" };
+  unsigned int i;
+
+  (void)state;
+  log_in();
+  kept_out = acct_session = 1;
+
+  for (i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+    n_fail = n_lines = 0;
+    fail_code[0] = fail_context[0] = '\0';
+    run(subs[i], "LIST", NULL);
+    assert_int_equal(n_fail, 1);
+    assert_string_equal(fail_code, "TLS_REQUIRED");
+    assert_string_equal(fail_context, named[i]);
+    assert_non_null(strstr(fail_desc, "require a TLS connection"));
+    assert_int_equal(n_lines, 0);
+    assert_string_equal(written_key, "");
+  }
+  assert_int_equal(n_hold_fail, 0);
+
+  n_fail = 0;
+  run("FROB", NULL, NULL);
+  assert_int_equal(n_fail, 1);
+  assert_string_equal(fail_code, "INVALID_PARAMETERS");
+  assert_string_equal(fail_desc, "Unknown PERSISTENCE subcommand");
+}
+
+/* SET does not FAIL when it changes nothing (the recorded ruling for a
+ * refused SET ON): it is answered by the WARN that says why
+ * (bounce_hold_on_fail(): TLS_REQUIRED) -- and by nothing else.  No
+ * STATUS: STATUS is refused this connection, and a SET does not hand it
+ * out.  For ON, OFF and DEFAULT, and for a SET with no or a wrong
+ * argument: nothing is written, no session is ended, no SET echo. */
+static void test_kept_out_set_is_warned_and_changes_nothing(void **state)
+{
+  static const char *args[] = { "ON", "OFF", "DEFAULT", "frob", NULL };
+  unsigned int i;
+
+  (void)state;
+  log_in();
+  kept_out = acct_session = 1;
+  draft_extras = 1;   /* the SET echo would be sent */
+
+  for (i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+    n_fail = n_lines = n_hold_fail = 0;
+    run("SET", args[i], NULL);
+    assert_int_equal(n_fail, 0);
+    assert_int_equal(n_hold_fail, 1);
+    assert_int_equal(hold_fail_plan, BOUNCE_HOLD_REFUSE_TLS);
+    assert_string_equal(hold_fail_context, "SET");
+    assert_int_equal(n_lines, 0);                     /* no STATUS */
+    assert_string_equal(written_key, "");
+  }
+}
+
+/* Anybody else is answered as before, and the predicate is the one thing
+ * asked: a connection it says no for -- a member of a session, a TLS
+ * connection, any connection with the setting off -- has every
+ * subcommand; a client that is not logged in gets ACCOUNT_REQUIRED, not
+ * the TLS answer. */
+static void test_tls_rule_leaves_the_others_alone(void **state)
+{
+  (void)state;
+
+  /* not logged in (the predicate is never true for it) */
+  run("STATUS", NULL, NULL);
+  assert_int_equal(n_fail, 1);
+  assert_string_equal(fail_code, "ACCOUNT_REQUIRED");
+  run("SET", "ON", NULL);
+  assert_int_equal(n_fail, 2);
+  assert_string_equal(fail_code, "ACCOUNT_REQUIRED");
+  assert_int_equal(n_hold_fail, 0);
+  assert_int_equal(n_lines, 0);
+  assert_true(gate_asked >= 2);
+
+  log_in();
+  n_fail = n_lines = 0;
+  run("STATUS", NULL, NULL);
+  assert_int_equal(n_fail, 0);
+  assert_int_equal(n_lines, 1);
+  run("SET", "OFF", NULL);
+  assert_string_equal(written_key, "draft/persistence/hold");
+  assert_string_equal(written_value, "0");
+  assert_int_equal(n_hold_fail, 0);
+}
+
+/* The rule keeps a plaintext login from its account's session, so it is
+ * not for one whose account has none: kept out of every session all the
+ * same (the profile rule holds for it), it has every subcommand, as any
+ * connection in no session has -- its STATUS line, and a SET OFF that
+ * writes the account's hold preference -- and is given no TLS answer.
+ * (SET ON is refused it by the hold-on plan, not by this rule: the plan
+ * is a stub here.) */
+static void test_kept_out_without_a_session_keeps_its_subcommands(void **state)
+{
+  (void)state;
+  log_in();
+  kept_out = 1;
+  acct_session = 0;
+
+  run("STATUS", NULL, NULL);
+  assert_int_equal(n_fail, 0);
+  assert_int_equal(n_lines, 1);
+  assert_non_null(strstr(last_line, "PERSISTENCE STATUS"));
+
+  n_lines = 0;
+  run("LIST", NULL, NULL);
+  assert_int_equal(n_fail, 0);
+  assert_int_equal(n_lines, 1);
+  assert_non_null(strstr(last_line, "ENDOFLIST"));
+
+  run("SET", "OFF", NULL);
+  assert_int_equal(n_fail, 0);
+  assert_int_equal(n_hold_fail, 0);
+  assert_string_equal(written_key, "draft/persistence/hold");
+  assert_string_equal(written_value, "0");
+  assert_true(gate_asked >= 3);
+}
+
+/* PERSISTENCE is a command of a client that is not registered yet too,
+ * and LIST is answered by the account its SASL proved: every session of
+ * the account, with its id, state, nick, channels and server.  A
+ * plaintext client could read that before the registration that leaves
+ * it beside the session.  It is refused there as it is after: FAIL
+ * PERSISTENCE TLS_REQUIRED LIST, nothing listed -- when the setting is on,
+ * the connection is not TLS, the bouncer is on for it and the account has
+ * a session.  Otherwise LIST answers as it always did, and so does
+ * ATTACH, which lists nothing. */
+static void test_list_before_registration_is_refused_beside_a_session(void **state)
+{
+  (void)state;
+  cli_status(&cli) = STAT_UNKNOWN;
+  SetFlag(&cli, FLAG_SASLCOMPLETE);
+  strcpy(cli_saslaccount(&cli), "alice");
+  require_tls = bouncer_on = acct_session = 1;
+
+  run("LIST", NULL, NULL);
+  assert_int_equal(n_fail, 1);
+  assert_string_equal(fail_code, "TLS_REQUIRED");
+  assert_string_equal(fail_context, "LIST");
+  assert_non_null(strstr(fail_desc, "require a TLS connection"));
+  assert_int_equal(n_lines, 0);
+  assert_string_equal(sessions_asked_of, "alice");
+  run("list", NULL, NULL);
+  assert_int_equal(n_fail, 2);
+  assert_int_equal(n_lines, 0);
+
+  /* ATTACH pins a profile and lists nothing: as before */
+  n_fail = 0;
+  run("ATTACH", "default", NULL);
+  assert_int_equal(n_fail, 0);
+  assert_int_equal(n_lines, 1);
+  assert_non_null(strstr(last_line, "ATTACH"));
+
+  /* no session of the account: an empty list */
+  n_lines = 0;
+  acct_session = 0;
+  run("LIST", NULL, NULL);
+  assert_int_equal(n_fail, 0);
+  assert_int_equal(n_lines, 1);
+  assert_non_null(strstr(last_line, "ENDOFLIST"));
+  acct_session = 1;
+
+  /* a TLS connection; the setting off; the bouncer off for it */
+  n_lines = 0;
+  SetFlag(&cli, FLAG_SSL);
+  run("LIST", NULL, NULL);
+  ClrFlag(&cli, FLAG_SSL);
+  require_tls = 0;
+  run("LIST", NULL, NULL);
+  require_tls = 1;
+  bouncer_on = 0;
+  run("LIST", NULL, NULL);
+  bouncer_on = 1;
+  assert_int_equal(n_fail, 0);
+  assert_int_equal(n_lines, 3);
+
+  /* SASL not complete: no account yet, as before */
+  ClrFlag(&cli, FLAG_SASLCOMPLETE);
+  run("LIST", NULL, NULL);
+  assert_int_equal(n_fail, 1);
+  assert_string_equal(fail_code, "ACCOUNT_REQUIRED");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -381,6 +631,11 @@ int main(void)
     cmocka_unit_test_setup(test_set_echo_for_vendor_cap, setup),
     cmocka_unit_test_setup(test_restore_batch_type, setup),
     cmocka_unit_test_setup(test_unknown_subcommand_fails, setup),
+    cmocka_unit_test_setup(test_kept_out_is_refused_every_subcommand, setup),
+    cmocka_unit_test_setup(test_kept_out_set_is_warned_and_changes_nothing, setup),
+    cmocka_unit_test_setup(test_tls_rule_leaves_the_others_alone, setup),
+    cmocka_unit_test_setup(test_kept_out_without_a_session_keeps_its_subcommands, setup),
+    cmocka_unit_test_setup(test_list_before_registration_is_refused_beside_a_session, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

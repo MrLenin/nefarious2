@@ -1107,6 +1107,13 @@ int bounce_tls_kept_out(struct Client *cptr)
   return !IsBouncerAlias(cptr) && !bounce_get_session(cptr);
 }
 
+/** See include/bouncer_session.h. */
+int bounce_tls_beside_session(struct Client *cptr)
+{
+  /* Kept out is ours, registered and logged in: it has an account. */
+  return bounce_tls_kept_out(cptr) && bounce_has_sessions(cli_account(cptr));
+}
+
 static int bounce_choose_read(struct Client *cptr, const char *account,
                               const char *kc_id,
                               struct BouncerSession **sessions,

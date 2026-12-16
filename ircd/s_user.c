@@ -3202,6 +3202,10 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
   /* This command logged a registered user in (+r): the account's modes
    * follow, after the write (metadata_mode_sync_restore). */
   int account_login = 0;
+  /* A hold letter of this command was refused for an asker that
+   * BOUNCER_REQUIRE_TLS keeps out of its account's session: answered once
+   * for the line. */
+  int hold_tls_told = 0;
 
   if (MyUser(sptr) && (allow_modes & ALLOWMODES_SVSMODE))
     is_svsmode = 1;
@@ -3559,6 +3563,32 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
         }
         break;
       case 'b':
+        /* BOUNCER_REQUIRE_TLS: a plaintext login of ours that the setting
+         * keeps out of a session its account has has no bouncer commands
+         * (bounce_tls_beside_session(), which BOUNCER and PERSISTENCE ask
+         * too).  Its own +b or -b changes nothing: no mode, no stored
+         * preference, no session joined, made or ended, nothing on the
+         * wire.  It is answered as a refused hold-on is (FAIL MODE
+         * TLS_REQUIRED <nick>), once for the line.  The asker, not the
+         * target, and only that asker: a member of a session, plaintext
+         * or not (its primary, or a device typing for its primary), keeps
+         * its +b and -b; so does a client the bouncer is off for (the
+         * letter is its preference alone, as before, on a server that
+         * runs no bouncer); so does a plaintext login whose account has
+         * no session (its -b clears the mode and the preference, its +b
+         * is refused by the hold-on plan below, as before this rule); and
+         * a +b or -b that services or a server set on a plaintext user
+         * (SVSMODE, OPMODE), a device's on another server, and the
+         * account's stored modes applied at a login (umode_sync_apply(),
+         * not this loop) are not this connection's command and go on as
+         * before. */
+        if (!is_svsmode && bounce_tls_beside_session(sptr)) {
+          if (!hold_tls_told)
+            bounce_hold_on_fail(sptr, "MODE", BOUNCE_HOLD_REFUSE_TLS,
+                                cli_name(acptr));
+          hold_tls_told = 1;
+          break;
+        }
         if (what == MODE_ADD) {
           enum bounce_hold_on_plan plan = BOUNCE_HOLD_NOOP;
 

@@ -1030,6 +1030,65 @@ static int persistence_cmd_list(struct Client *sptr)
   return 0;
 }
 
+/** The PERSISTENCE subcommand that BOUNCER_REQUIRE_TLS refuses @a sptr,
+ * or NULL when the line is answered as it always was.
+ *
+ * Refused: every subcommand this server has, from a plaintext login the
+ * setting keeps out of a session its account has
+ * (bounce_tls_beside_session()): it has no bouncer commands, so none
+ * reads or changes anything of its account.
+ *
+ * Refused as well: LIST from a client that is not registered yet, when
+ * the registration it is about to complete would leave it there -- its
+ * SASL is complete, the setting refuses the connection, the bouncer is
+ * on for it, and the account its SASL proved has a session.  LIST is
+ * answered by that account before registration (persistence_account_for())
+ * and names every session of it, with its nick, channels and server;
+ * the predicate above is never true before registration.  (The client's
+ * class is attached only when registration completes, so in that window
+ * "the bouncer is on for it" is BOUNCER_ENABLE alone: on a server that
+ * turns the bouncer on by a bouncer class only, this LIST is answered.)
+ * ATTACH, the other subcommand of that window, is left: it tells only
+ * whether a profile of that name exists and pins it on the connection,
+ * and nothing of a session reads the pin for a connection kept out --
+ * JOIN, PART and the delivery filter ask bounce_tls_kept_out() first,
+ * and beside a session its PERSISTENCE subcommands are refused above.
+ * The rest need a login the client does not have yet (ACCOUNT_REQUIRED).
+ *
+ * Not refused: any other connection -- a member of a session, a TLS
+ * connection, a client that is not logged in (ACCOUNT_REQUIRED and the
+ * rest, as before), one the bouncer is off for, and a plaintext login
+ * whose account has no session (nothing is kept from it; turning hold on
+ * is refused it by the hold-on plan, as before) -- and a subcommand this
+ * server does not have.  The name is ours, never the caller's text.
+ * @param[in] sptr The caller.
+ * @param[in] sub The subcommand.
+ * @return The subcommand's name (GET is STATUS), or NULL. */
+static const char *persistence_tls_gated(struct Client *sptr, const char *sub)
+{
+  static const char *const subs[] = { "STATUS", "SET", "PROFILE", "ATTACH",
+                                      "REPLAY", "DETACH", "LIST" };
+  unsigned int i;
+
+  if (!IsUser(sptr)) {
+    const char *account;
+
+    if (0 != ircd_strcmp(sub, "LIST") || !IsSASLComplete(sptr)
+        || !bounce_tls_refused(sptr) || !bounce_enabled_for(sptr))
+      return NULL;
+    account = persistence_account_for(sptr);
+    return (account && bounce_has_sessions(account)) ? "LIST" : NULL;
+  }
+  if (!bounce_tls_beside_session(sptr))
+    return NULL;
+  if (0 == ircd_strcmp(sub, "GET"))
+    sub = "STATUS";
+  for (i = 0; i < sizeof(subs) / sizeof(subs[0]); i++)
+    if (0 == ircd_strcmp(sub, subs[i]))
+      return subs[i];
+  return NULL;
+}
+
 int m_persistence(struct Client *cptr, struct Client *sptr,
                   int parc, char *parv[])
 {
@@ -1049,6 +1108,32 @@ int m_persistence(struct Client *cptr, struct Client *sptr,
    * carries the label, several are one labeled batch, none is ACKed --
    * counted as they go out (labeled_batch_defer()). */
   labeled_batch_defer(sptr);
+
+  /* BOUNCER_REQUIRE_TLS: a plaintext login the setting keeps out of a
+   * session its account has has no bouncer commands
+   * (bounce_tls_beside_session(), which BOUNCER and MODE +b/-b ask too;
+   * before registration, LIST alone: persistence_tls_gated()).  Each
+   * subcommand is answered before it runs: FAIL PERSISTENCE TLS_REQUIRED
+   * <subcommand>.
+   * But SET, the specification's own, which does not FAIL when it changes
+   * nothing (ruling W3-T12c-2b-f1a, as a refused SET ON): a WARN saying
+   * why, for ON, OFF and DEFAULT alike -- and no STATUS after it, which
+   * that ruling's SET ON sends: STATUS is refused this connection, and a
+   * SET does not hand it out. */
+  {
+    const char *gated = persistence_tls_gated(sptr, sub);
+
+    if (gated && 0 == strcmp(gated, "SET")) {
+      bounce_hold_on_fail(sptr, "PERSISTENCE", BOUNCE_HOLD_REFUSE_TLS, "SET");
+      return 0;
+    }
+    if (gated) {
+      send_fail(sptr, "PERSISTENCE", "TLS_REQUIRED", gated,
+                "Bouncer sessions require a TLS connection; reconnect with "
+                "TLS");
+      return 0;
+    }
+  }
 
   if (0 == ircd_strcmp(sub, "STATUS") || 0 == ircd_strcmp(sub, "GET"))
     return persistence_cmd_status(sptr);

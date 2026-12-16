@@ -2654,6 +2654,9 @@ extern int bounce_tls_refused(struct Client *cptr);
  * connected (the answer goes to 0): those channels stay hidden from it
  * until it joins them again (doc/readme.features).
  *
+ * The commands that read and change the account's bouncer state ask
+ * another question, with the session in it: bounce_tls_beside_session().
+ *
  * Never a member of a session, plaintext as it may be: a primary or a
  * device from before the setting was turned on stays what it was.  Never
  * a client the bouncer is off for: BOUNCER_REQUIRE_TLS is on by default
@@ -2663,6 +2666,30 @@ extern int bounce_tls_refused(struct Client *cptr);
  * registered yet, for one with no account, and for another server's
  * user. */
 extern int bounce_tls_kept_out(struct Client *cptr);
+/** Is @a cptr a plaintext login that BOUNCER_REQUIRE_TLS keeps out of a
+ * session its account has: kept out (bounce_tls_kept_out()), and the
+ * account has a session this server knows, live or held
+ * (bounce_has_sessions())?
+ *
+ * Such a connection shares the account with that session and nothing
+ * else.  It has no bouncer commands: this is what the three ways a
+ * connection reads or changes its own account's sessions or hold
+ * preference ask first -- the BOUNCER command (m_bouncer()), PERSISTENCE
+ * (m_persistence()) and a user's own MODE +b or -b (set_user_mode()) --
+ * and each answers TLS_REQUIRED.
+ *
+ * Not a connection whose account has no session: nothing is there to keep
+ * from it, and those commands answer it as they answer any connection in
+ * no session (its status, its sessions: none; its hold preference turned
+ * off or cleared by -b).  Turning hold on is refused it all the same, by
+ * the hold-on plan (BOUNCE_HOLD_REFUSE_TLS), as before this predicate.
+ * The answer changes when a session of the account is made or ends: right
+ * for a command, and the reason the profile rule does not ask this one.
+ *
+ * 0 for a client that is not registered yet, as the predicate is.
+ * PERSISTENCE LIST, which such a client may send once its SASL is done,
+ * asks the same of it by its parts (persistence_tls_gated()). */
+extern int bounce_tls_beside_session(struct Client *cptr);
 /** Tell @a cptr, a plaintext login that BOUNCER_REQUIRE_TLS kept out of
  * every session (bounce_auto_resume()'s BOUNCE_RESUME_PLAINTEXT), why it
  * has none and what to do: NOTE BOUNCER TLS_REQUIRED.  Called by

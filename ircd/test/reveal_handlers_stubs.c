@@ -13,6 +13,15 @@
  * beside its account's session, up to the 433 that answers the session's
  * nick: the seven lookups on that way are the test's own (they fail any
  * other case); everything past the nick check is still here.
+ * Three more call the real set_user_mode() for a +b or -b typed by a
+ * plaintext login BOUNCER_REQUIRE_TLS keeps out of its account's session,
+ * which the rule answers before the letter does anything, and by any
+ * other connection -- one whose account has no session among them --
+ * whose +b goes to the hold-on plan and whose -b, in no session, clears
+ * the mode and writes the preference: the rule's question, the refusal's
+ * answer, a plan that refuses, the session lookup (none) and the
+ * account's writer are the test's own; what a +b does once it is taken,
+ * and the end of a session by a -b, are still here.
  */
 #include <stdarg.h>
 #include <stddef.h>
@@ -39,13 +48,8 @@ NEVER(bounce_emit_alias_update)
 NEVER(bounce_end_asker_applies)
 NEVER(bounce_find_by_account)
 NEVER(bounce_free_temp_client)
-NEVER(bounce_get_session)
 NEVER(bounce_hold_on)
 NEVER(bounce_hold_on_acts)
-NEVER(bounce_hold_on_fail)
-NEVER(bounce_hold_on_plan_for)
-NEVER(bounce_hold_on_refused)
-NEVER(bounce_hold_tail_step)
 NEVER(bounce_is_draining_registration)
 NEVER(bounce_is_pending_registration)
 NEVER(bounce_kill_session)
@@ -62,7 +66,6 @@ NEVER(bounce_session_primary_is_identity)
 NEVER(bounce_setup_local_alias)
 NEVER(bounce_set_n_sessid_hint)
 NEVER(bounce_sync_session_snomask)
-NEVER(bounce_sync_session_umodes)
 NEVER(bounce_tls_login_beside)
 NEVER(bounce_tls_login_note)
 NEVER(bounce_tls_refused)
@@ -85,10 +88,8 @@ NEVER(IPcheck_connect_succeeded)
 NEVER(IPcheck_login_refund)
 NEVER(make_client)
 NEVER(metadata_account_get_version)
-NEVER(metadata_account_write)
 NEVER(metadata_announce_registered)
 NEVER(metadata_burst_self_to_client)
-NEVER(metadata_client_memory_set)
 NEVER(metadata_load_account)
 NEVER(metadata_mode_sync_restore)
 NEVER(metadata_prereg_move)

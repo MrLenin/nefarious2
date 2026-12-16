@@ -1084,9 +1084,53 @@ nor goes into one.  It is never refused the login for that:
    on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
    PERSISTENCE, a FAIL otherwise), whether it would join the account's
    session or make one; BOUNCER TOKEN and BOUNCER RESUME answer FAIL
-   TLS_REQUIRED the same way.  (A connection beside a session still
-   takes the account's stored modes, +b among them when the account has
-   hold on; on a connection in no session that mode holds nothing.)
+   TLS_REQUIRED the same way.
+ - A plaintext connection beside a session of its account (kept out of
+   it by this setting, the account having a session the server knows,
+   live or held) shares the account with that session and nothing else:
+   it has no bouncer commands.  Every BOUNCER and PERSISTENCE subcommand
+   about its own account, and its own MODE +b or -b, is refused with
+   code TLS_REQUIRED before it reads or changes anything: FAIL BOUNCER
+   TLS_REQUIRED <subcommand>, FAIL PERSISTENCE TLS_REQUIRED <subcommand>,
+   FAIL MODE TLS_REQUIRED <nick>.  PERSISTENCE SET differs in form only:
+   it is answered by WARN PERSISTENCE TLS_REQUIRED SET alone, since a SET
+   that changes nothing does not FAIL; the STATUS a refused SET otherwise
+   carries is not sent, because PERSISTENCE STATUS is refused that
+   connection too.  PERSISTENCE LIST is refused the same way before
+   registration, once SASL has named the account: it would list the
+   account's sessions to a plaintext client about to register beside
+   them.  So a user who has only a plaintext client cannot look at,
+   rename, reset or end the account's session, or change its hold
+   preference, until they connect with TLS.
+   A plaintext login whose account has no session keeps these commands:
+   there is no session to keep from it.  It reads its status and its
+   empty session list, and can turn the account's hold preference off
+   (PERSISTENCE SET OFF, BOUNCER SET HOLD off, MODE -b, which also clears
+   a +b the account's stored modes gave it); turning hold on is refused
+   it as above.  The commands go when a session of the account appears
+   (a TLS login made one) and come back when the last one ends.
+   Answered as they always were: a subcommand the server does not have;
+   an oper's subcommand from a user who is no oper (NOPRIVS); BOUNCER
+   HELP; the oper forms, which act on this server or on an account the
+   oper names (BOUNCER STATUS, ORESET <account>, LISTSESSIONS *|all,
+   HISTORY <nick>); a +b or -b that services set on the connection
+   (SVSMODE); and the account's stored modes, which a connection beside
+   a session still takes at its login, +b among them when the account
+   has hold on (on a connection in no session that mode holds nothing).
+   A client that is not logged in is told what it was always told
+   (ACCOUNT_REQUIRED), TLS or not.  On a server where the bouncer is off
+   for the connection (BOUNCER_ENABLE FALSE and no bouncer class)
+   nothing here applies: the setting keeps a login out of nothing there,
+   and its commands and MODE +b answer as they did.
+ - A plaintext connection that is already in a session keeps every
+   command it has, on its own session.  Turning the setting on (a rehash,
+   /SET) does nothing to the plaintext connections that are members of a
+   session at that moment and tells them nothing: they stay members
+   until they leave, and can still reset, end or leave their session.
+   What the setting still refuses such a member is the making of another
+   session: BOUNCER TOKEN answers FAIL TLS_REQUIRED.  Once it has left
+   (or its session has ended) it is a plaintext connection in no
+   session, as above.
 
 Set this the same on every server of the network.  The setting is this
 server's own and is not sent to the others: each server applies it to

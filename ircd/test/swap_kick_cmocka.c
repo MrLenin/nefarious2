@@ -963,7 +963,8 @@ static void the_setting_keeps_out_a_plaintext_login_in_no_session(void **state)
   assert_false(bounce_tls_kept_out(&erin.cli));
   bouncer_on = 1;
 
-  /* an account with no session: kept from making one all the same */
+  /* an account with no session: kept from making one all the same (the
+   * profile rule is the same with or without a session) */
   strcpy(erin.user.account, "nobody");
   assert_true(bounce_tls_kept_out(&erin.cli));
   strcpy(erin.user.account, "dave");
@@ -993,6 +994,55 @@ static void the_setting_keeps_out_a_plaintext_login_in_no_session(void **state)
   assert_true(bounce_tls_kept_out(&erin.cli));    /* and erin still is */
 }
 
+/** bounce_tls_beside_session(), what the command gates ask: kept out, and
+ * the account has a session this server knows -- live or held.  Not a
+ * connection kept out whose account has no session: it keeps its
+ * commands (there is no session to keep from it), while the profile rule
+ * above still holds for it.  And nobody the setting does not keep out. */
+static void the_command_gate_is_for_a_login_kept_out_beside_a_session(void **state)
+{
+  a_live_session_of_dave();
+  require_tls = 1;
+  SetAccount(&erin.cli);
+  strcpy(erin.user.account, "dave");
+
+  assert_true(bounce_tls_beside_session(&erin.cli));
+
+  dave_session.hs_state = BOUNCE_HOLDING;         /* a held session too */
+  assert_true(bounce_tls_beside_session(&erin.cli));
+  dave_session.hs_state = BOUNCE_ACTIVE;
+
+  /* an account with no session: kept out, and not beside one */
+  strcpy(erin.user.account, "nobody");
+  assert_true(bounce_tls_kept_out(&erin.cli));
+  assert_false(bounce_tls_beside_session(&erin.cli));
+  strcpy(erin.user.account, "dave");
+
+  /* its account's last session gone: the same connection, no longer */
+  accountHash[account_hash("dave")] = NULL;
+  assert_true(bounce_tls_kept_out(&erin.cli));
+  assert_false(bounce_tls_beside_session(&erin.cli));
+  accountHash[account_hash("dave")] = &dave_sessions;
+  assert_true(bounce_tls_beside_session(&erin.cli));
+
+  /* nobody the setting does not keep out, session or not */
+  require_tls = 0;
+  assert_false(bounce_tls_beside_session(&erin.cli));
+  require_tls = 1;
+  bouncer_on = 0;
+  assert_false(bounce_tls_beside_session(&erin.cli));
+  bouncer_on = 1;
+  SetSSL(&erin.cli);
+  assert_false(bounce_tls_beside_session(&erin.cli));
+  ClearSSL(&erin.cli);
+  ClrFlag(&erin.cli, FLAG_ACCOUNT);
+  assert_false(bounce_tls_beside_session(&erin.cli));
+  SetAccount(&erin.cli);
+  assert_false(bounce_tls_beside_session(&face.cli));   /* its primary */
+  assert_false(bounce_tls_beside_session(&phone.cli));  /* its device */
+  assert_false(bounce_tls_beside_session(NULL));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1013,6 +1063,7 @@ int main(void)
     cmocka_unit_test(a_plaintext_registration_is_beside_a_session_passed_over),
     cmocka_unit_test(a_plaintext_registration_without_a_session_makes_none),
     cmocka_unit_test(the_setting_keeps_out_a_plaintext_login_in_no_session),
+    cmocka_unit_test(the_command_gate_is_for_a_login_kept_out_beside_a_session),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

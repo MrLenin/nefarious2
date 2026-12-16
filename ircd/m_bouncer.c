@@ -1375,6 +1375,75 @@ static int bouncer_help(struct Client *sptr, int parc, char *parv[])
  * @param[in] parv Parameters.
  * @return 0 on success.
  */
+/** The BOUNCER subcommands about the caller's own account -- its sessions
+ * and its hold preference -- and whether each is an oper's alone.  The
+ * name a refusal gives is ours, never the caller's text. */
+static const struct {
+  const char *name;   /**< the subcommand */
+  int oper;           /**< answered NOPRIVS to a user who is no oper */
+} bouncer_own_subcmds[] = {
+  { "SET", 0 }, { "INFO", 0 }, { "LISTCLIENTS", 0 }, { "HISTORY", 0 },
+  { "RESET", 0 }, { "TOKEN", 1 }, { "RESUME", 1 }, { "LISTSESSIONS", 1 },
+  { "DISCONNECT", 1 }, { "SETNAME", 1 }, { "SETTINGS", 1 }
+};
+
+/** The BOUNCER subcommand that BOUNCER_REQUIRE_TLS refuses @a sptr on
+ * this line, or NULL when the line is answered as it always was.
+ *
+ * Refused: a subcommand about the caller's own account, from a plaintext
+ * login the setting keeps out of a session its account has
+ * (bounce_tls_beside_session()).  That connection has no bouncer
+ * commands: nothing of the account's sessions or hold preference is read
+ * or changed over it.
+ *
+ * Not refused, so that nobody gets a TLS answer for a line that had
+ * another one:
+ *  - any other connection: a member of a session, plaintext or not (one
+ *    from before the setting was on keeps every command, on its own
+ *    session), a TLS connection, a client that is not logged in
+ *    (ACCOUNT_REQUIRED, as before); one the bouncer is off for never
+ *    comes this far (m_bouncer() answers DISABLED); and a plaintext login
+ *    whose account has no session -- nothing is kept from it, and each
+ *    subcommand gives it its own answer (INFO, "no session"; SET HOLD
+ *    off writes the preference; SET HOLD on and TOKEN are refused it for
+ *    TLS by their own checks, as before);
+ *  - a subcommand this server does not have, HELP (text), and STATUS and
+ *    ORESET, an oper's forms that act on this server or on an account the
+ *    oper names;
+ *  - an oper's subcommand from a user who is no oper: NOPRIVS, as before;
+ *  - the oper forms of two own subcommands: LISTSESSIONS *|all, and
+ *    HISTORY <nick> from an oper (from a user the nick is ignored and the
+ *    caller's own session is read).  An oper may name its own account or
+ *    nick there; these forms are not the rule's business either way.
+ * @param[in] sptr The caller.
+ * @param[in] subcmd The subcommand.
+ * @param[in] parc Parameter count.
+ * @param[in] parv Parameters.
+ * @return The subcommand's name, or NULL. */
+static const char *bouncer_tls_gated(struct Client *sptr, const char *subcmd,
+                                     int parc, char *parv[])
+{
+  int oper = IsOper(sptr) || IsAnOper(sptr);
+  unsigned int i;
+
+  if (!bounce_tls_beside_session(sptr))
+    return NULL;
+  for (i = 0;
+       i < sizeof(bouncer_own_subcmds) / sizeof(bouncer_own_subcmds[0]); i++)
+    if (0 == ircd_strcmp(subcmd, bouncer_own_subcmds[i].name))
+      break;
+  if (i >= sizeof(bouncer_own_subcmds) / sizeof(bouncer_own_subcmds[0]))
+    return NULL;
+  if (bouncer_own_subcmds[i].oper && !oper)
+    return NULL;
+  if (0 == ircd_strcmp(subcmd, "LISTSESSIONS") && parc >= 3 && parv[2]
+      && (0 == strcmp(parv[2], "*") || 0 == ircd_strcmp(parv[2], "all")))
+    return NULL;
+  if (0 == ircd_strcmp(subcmd, "HISTORY") && parc >= 3 && oper)
+    return NULL;
+  return bouncer_own_subcmds[i].name;
+}
+
 int m_bouncer(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   const char *subcmd;
@@ -1400,6 +1469,22 @@ int m_bouncer(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
    * line carries the label, several are one labeled batch, none is ACKed
    * -- counted as they go out (labeled_batch_defer()). */
   labeled_batch_defer(sptr);
+
+  /* BOUNCER_REQUIRE_TLS: a plaintext login the setting keeps out of a
+   * session its account has has no bouncer commands
+   * (bounce_tls_beside_session(), which PERSISTENCE and MODE +b/-b ask
+   * too).  A subcommand about its own account is refused here, before it
+   * reads a session or the hold preference, with the answer a refused
+   * hold-on gives (FAIL BOUNCER TLS_REQUIRED <subcommand>); everything
+   * else goes on as it always did (bouncer_tls_gated()). */
+  {
+    const char *gated = bouncer_tls_gated(sptr, subcmd, parc, parv);
+
+    if (gated) {
+      bounce_hold_on_fail(sptr, "BOUNCER", BOUNCE_HOLD_REFUSE_TLS, gated);
+      return 0;
+    }
+  }
 
   /* --- User-facing commands --- */
 
